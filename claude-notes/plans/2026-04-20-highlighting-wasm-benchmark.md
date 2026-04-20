@@ -120,18 +120,21 @@ not a decision input.
 
 ### Phase 4 — run + report
 
-- [ ] Run `cargo bench -p quarto-highlight` on a quiet machine. Note
-      OS + CPU + Rust version in the report.
-- [ ] Collect criterion HTML reports from `target/criterion/`.
-- [ ] **Write the results into this plan document** under a new
-      "Results" section: table of static/wasm/ratio per (grammar,
-      size, op), one-time JIT cost per grammar, hardware context.
-- [ ] Apply the decision criteria and record the architectural
-      decision (with a one-paragraph rationale) in this plan.
-- [ ] If decision is "uniform dynamic path", amend
+- [x] Run `cargo bench -p quarto-highlight` (Apple M1 Max, macOS
+      Darwin 24.6.0, rustc 1.94.0-nightly 2026-01-14). Hardware +
+      toolchain recorded in the Results section.
+- [x] Criterion HTML reports produced under `target/criterion/`
+      (gitignored via `target/`; not committed).
+- [x] Results section filled in with all 24 criterion medians + 2
+      cold-start measurements + wasm/static ratios.
+- [x] Decision criteria applied. Outcome: **gray zone** (4 of 6
+      highlight ratios land between 2.0× and 2.4×, JIT is
+      comfortably under threshold) — re-opens the architectural
+      conversation with the user rather than defaulting.
+- [ ] After conversation: amend
       `claude-notes/plans/2026-04-19-syntax-highlighting-design.md`
-      Phase 3 to reflect the new architecture. If "keep two paths",
-      note that here and in the design plan's Phase 3.
+      Phase 3 to reflect whichever direction the user chooses, and
+      close the branch.
 
 ## Explicit scope caveats
 
@@ -196,8 +199,108 @@ Disadvantages already understood qualitatively:
 
 ## Results
 
-*(To be filled in after the benchmark runs.)*
+Benchmark run: 2026-04-20.
+
+**Hardware / toolchain:**
+
+- Apple M1 Max, 10 performance + efficiency cores.
+- macOS Darwin 24.6.0 (arm64).
+- rustc 1.94.0-nightly (86a49fd71 2026-01-14).
+- criterion 0.5; release profile; default criterion settings
+  (warmup 3 s, measurement ≥ 5 s, 100 samples).
+- Raw criterion log: `/tmp/bench-results.txt` (local during run);
+  HTML reports under `target/criterion/`.
+
+### Cold-start (one-shot, outside criterion warmup)
+
+| grammar | load + first parse | `HighlightConfiguration::new` | total first-use |
+|---|---|---|---|
+| python | 25.8 ms | 5.3 ms | 31.1 ms |
+| javascript | 31.0 ms | 7.9 ms | 38.9 ms |
+
+Both are well under the plan's 50 ms "uniform dynamic defensible"
+threshold. This component of the decision is unambiguous.
+
+### Criterion median timings and wasm/static ratios
+
+All times are criterion medians. Ratio = wasm ÷ static.
+
+**Parse only** (sanity check; not the decision metric):
+
+| (grammar, size) | static | wasm | ratio |
+|---|---|---|---|
+| python small (476 B) | 59.1 µs | 155.1 µs | **2.63×** |
+| python medium (~15 KB) | 1.295 ms | 3.521 ms | **2.72×** |
+| python large (~115 KB) | 9.154 ms | 26.21 ms | **2.86×** |
+| javascript small (641 B) | 57.0 µs | 168.3 µs | **2.95×** |
+| javascript medium (~20 KB) | 1.867 ms | 5.010 ms | **2.68×** |
+| javascript large (~155 KB) | 9.513 ms | 32.78 ms | **3.45×** |
+
+**Parse + highlight** (the decision metric):
+
+| (grammar, size) | static | wasm | ratio |
+|---|---|---|---|
+| python small (476 B) | 103.0 µs | 201.1 µs | **1.95×** |
+| python medium (~15 KB) | 2.024 ms | 4.251 ms | **2.10×** |
+| python large (~115 KB) | 13.84 ms | 31.29 ms | **2.26×** |
+| javascript small (641 B) | 117.7 µs | 232.1 µs | **1.97×** |
+| javascript medium (~20 KB) | 3.172 ms | 6.352 ms | **2.00×** |
+| javascript large (~155 KB) | 16.74 ms | 39.77 ms | **2.38×** |
+
+**Observations:**
+
+- **Highlight ratios are remarkably consistent** — 1.95–2.38× across
+  every (grammar, size) pair. The wasmtime penalty is roughly a flat
+  2×, not a constant overhead that fades with larger inputs.
+- **Highlight ratios are *better* than parse-only ratios** (1.95–2.38×
+  vs. 2.63–3.45×). Reason: the query/event-walking cost after the
+  parse is identical in both paths; only the parse is slower under
+  wasmtime, so as highlight adds shared work on top of parse, the
+  ratio narrows. Confirmed arithmetically: python/small parse costs
+  59 µs static / 155 µs wasm (diff 96 µs); highlight adds ~44 µs of
+  query work to either path, shrinking the end-to-end ratio.
+- **Cold-start is not a concern.** 31–39 ms per grammar. Well under
+  the 50 ms "defensible" threshold.
+- **Absolute static-path perf** is reasonable: ~8 MiB/s on small
+  highlight, ~9 MiB/s on large highlight. Real code blocks (~500 B
+  typical) highlight in ~100 µs on the static path. Even at 2.3×, the
+  wasmtime path is ~230 µs per small block — imperceptible for one
+  cell, but noticeable when a document has dozens of cells.
 
 ## Decision
 
-*(To be filled in after the benchmark runs, per the criteria above.)*
+**Gray zone per the pre-stated criteria.** The decision rule said
+"uniform dynamic defensible if highlight ratio ≤ 2× on medium and
+large for both grammars, AND JIT < 50 ms." JIT is comfortably under.
+The highlight ratios are 1.95, 2.10, 2.26, 1.97, 2.00, 2.38 — four of
+the six are above 2.0×, so by the letter of the rule, "uniform
+dynamic" fails.
+
+But the margin is small and the ratios are tightly clustered. The
+plan anticipated this case: "2–5× ratio + 50–200 ms JIT → record the
+numbers and re-open the architecture discussion." Decision deferred
+pending that conversation.
+
+**Framing for the follow-up conversation** (not a recommendation — just
+what the numbers say):
+
+- If "2× slower highlighting" is tolerable for the common case (one
+  code cell per page, hundreds of µs either way), the uniformity win
+  is real — one code path, no stub-sysroot maintenance on hub-client,
+  no `#[cfg(not(target_arch = "wasm32"))]` gate on `CodeHighlightStage`.
+- If "2× slower highlighting" matters for the heavy case (documents
+  with many cells, or long-running preview/render sessions), the
+  two-path approach saves that 2× on the common path while still
+  supporting user grammars dynamically. The scaffolding of Phase 1/2
+  stays.
+- Neither direction is forced by the numbers. The choice is an
+  architectural taste call, not a perf call.
+
+**Follow-up benches (if the decision goes either way):**
+
+- Browser (web-tree-sitter + JS interop) perf is a separate unknown
+  and should be benched before committing to a specific hub-client
+  architecture. The native numbers do not generalize.
+- Multi-grammar cost: if Phase 3 ships 12 built-ins, `WasmStore`
+  amortizes work differently than 12 separate static Languages. Worth
+  measuring if we go uniform-dynamic.
