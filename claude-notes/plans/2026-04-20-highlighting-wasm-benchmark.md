@@ -2,8 +2,16 @@
 
 - **Date**: 2026-04-20
 - **Branch**: `benchmark/highlighting-wasm-options` (off `feature/quarto-2-highlighting`)
-- **Beads**: bd-gp8y (discovered-from bd-n7x2)
+- **Status**: **Done 2026-04-20 — keep native static-linking path.**
+  Highlight ratios landed at ~2× (1.95–2.38×), cold-start 31–39 ms,
+  gray zone per pre-stated criteria; architectural call was to keep
+  the common path on static-linked Rust grammars and route only user
+  grammars through wasmtime. Phase 3 of the syntax-highlighting
+  design plan stays as originally written. Full numbers + rationale
+  below under Results / Decision.
+- **Beads**: bd-gp8y (discovered-from bd-n7x2), closed 2026-04-20.
 - **Related plan**: `claude-notes/plans/2026-04-19-syntax-highlighting-design.md`
+  (unchanged by this benchmark).
 - **Related research**: `claude-notes/research/2026-04-20-grammar-wasm-stdlib-shims.md`
 
 ## Overview
@@ -131,10 +139,10 @@ not a decision input.
       highlight ratios land between 2.0× and 2.4×, JIT is
       comfortably under threshold) — re-opens the architectural
       conversation with the user rather than defaulting.
-- [ ] After conversation: amend
-      `claude-notes/plans/2026-04-19-syntax-highlighting-design.md`
-      Phase 3 to reflect whichever direction the user chooses, and
-      close the branch.
+- [x] Architectural decision recorded (2026-04-20: keep native
+      static-linking path; see Decision section below). No amendment
+      to the syntax-highlighting design plan needed — Phase 3 there
+      stays as originally written.
 
 ## Explicit scope caveats
 
@@ -269,38 +277,60 @@ All times are criterion medians. Ratio = wasm ÷ static.
 
 ## Decision
 
-**Gray zone per the pre-stated criteria.** The decision rule said
-"uniform dynamic defensible if highlight ratio ≤ 2× on medium and
-large for both grammars, AND JIT < 50 ms." JIT is comfortably under.
-The highlight ratios are 1.95, 2.10, 2.26, 1.97, 2.00, 2.38 — four of
-the six are above 2.0×, so by the letter of the rule, "uniform
-dynamic" fails.
+**2026-04-20: keep the native static-linking path for built-in grammars.**
 
-But the margin is small and the ratios are tightly clustered. The
-plan anticipated this case: "2–5× ratio + 50–200 ms JIT → record the
-numbers and re-open the architecture discussion." Decision deferred
-pending that conversation.
+The gray-zone numbers (highlight ratios 1.95–2.38×, cold-start
+31–39 ms) didn't force a choice, so the decision came down to
+architectural taste. We're keeping built-ins statically linked
+(Phase 3 as originally planned in
+`claude-notes/plans/2026-04-19-syntax-highlighting-design.md` is
+unchanged). User grammars continue to go through the dynamic
+`WasmStore` / `web-tree-sitter` path; that's Phase 4 work.
 
-**Framing for the follow-up conversation** (not a recommendation — just
-what the numbers say):
+**Why this call:**
 
-- If "2× slower highlighting" is tolerable for the common case (one
-  code cell per page, hundreds of µs either way), the uniformity win
-  is real — one code path, no stub-sysroot maintenance on hub-client,
-  no `#[cfg(not(target_arch = "wasm32"))]` gate on `CodeHighlightStage`.
-- If "2× slower highlighting" matters for the heavy case (documents
-  with many cells, or long-running preview/render sessions), the
-  two-path approach saves that 2× on the common path while still
-  supporting user grammars dynamically. The scaffolding of Phase 1/2
-  stays.
-- Neither direction is forced by the numbers. The choice is an
-  architectural taste call, not a perf call.
+- The ~2× highlight cost compounds on documents with many code
+  cells or long-running `quarto preview` sessions. The common path
+  deserves the headroom.
+- The Phase 1/2 investment (registry, per-grammar builder modules,
+  golden snapshots, all-languages smoke tests, query composition for
+  JS/TS/TSX) is real and the benchmark didn't produce a reason to
+  rework it.
+- The uniformity win (one code path across built-ins and user
+  grammars) is genuine but not load-bearing. Two code paths are
+  manageable — `Registry` for built-ins, `UserGrammars` for dynamic
+  — and they already share `HighlightConfiguration` + the
+  `collect_spans` walker.
+- The stub-sysroot maintenance on hub-client (one `towupper` line,
+  per the companion research note
+  `claude-notes/research/2026-04-20-grammar-wasm-stdlib-shims.md`)
+  is a smaller tax than we feared when we opened this question.
 
-**Follow-up benches (if the decision goes either way):**
+**What this decision does NOT foreclose:**
 
-- Browser (web-tree-sitter + JS interop) perf is a separate unknown
-  and should be benched before committing to a specific hub-client
-  architecture. The native numbers do not generalize.
-- Multi-grammar cost: if Phase 3 ships 12 built-ins, `WasmStore`
-  amortizes work differently than 12 separate static Languages. Worth
-  measuring if we go uniform-dynamic.
+- User grammars still come in dynamically via `WasmStore` on native
+  and `web-tree-sitter` on browser (Phase 4). Nothing here says
+  "avoid wasmtime" — just "don't route the common case through it
+  when we don't have to."
+- Future benchmarks on the browser side (web-tree-sitter + JS
+  interop) are still worth doing before committing to hub-client's
+  user-grammar architecture. This benchmark covered native only.
+- If the two-path maintenance cost turns out higher than expected,
+  or if browser numbers look different enough to change the picture,
+  revisiting this is on the table.
+
+**Not follow-up work from this benchmark:**
+
+- No amendment to the syntax-highlighting design plan. Phase 3 as
+  written still reflects the intended architecture.
+- No code changes merging from this branch. The benchmark code,
+  fetch script, and fixtures are the artifact; they stay on this
+  branch for reproducibility if the question comes back up.
+
+**Follow-up benches (if this decision is ever revisited):**
+
+- Browser (web-tree-sitter + JS interop) perf — separate unknown;
+  native numbers do not generalize.
+- Multi-grammar cost: if we did ever move built-ins to dynamic, one
+  `WasmStore` holding 12 Languages amortizes work differently than
+  12 separate static Languages.
