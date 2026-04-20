@@ -57,52 +57,66 @@ not a decision input.
 
 ### Phase 1 — scaffolding
 
-- [ ] Add `criterion` as a dev-dep in `crates/quarto-highlight/Cargo.toml`,
-      and register `[[bench]]` entries in the same `Cargo.toml`
-- [ ] Create `crates/quarto-highlight/benches/grammar_static_vs_wasm.rs`
-- [ ] Create `crates/quarto-highlight/benches/fixtures/` directory
-      (gitignored — the `.wasm` + sample files are reproducible inputs,
-      don't inflate the repo)
-- [ ] Add a `benches/fetch_fixtures.sh` script that downloads the
-      required `.wasm` files + sample corpora. Script must be
-      deterministic (pinned versions / commits) and resumable.
+- [x] Add `criterion` as a dev-dep in `crates/quarto-highlight/Cargo.toml`,
+      and register `[[bench]]` entry
+- [x] Create `crates/quarto-highlight/benches/grammar_static_vs_wasm.rs`
+      (stub; fleshed out in Phase 3)
+- [x] Gitignore `crates/quarto-highlight/benches/fixtures/` (root
+      `.gitignore`), keep `PROVENANCE.md` tracked
 
 ### Phase 2 — inputs
 
-- [ ] Source `.wasm` grammar modules from upstream GitHub releases:
-  - `tree-sitter-python.wasm` — pin to a release matching (or close
-    to) the `0.25` Cargo dep we use.
-  - `tree-sitter-javascript.wasm` — same, matching `0.25`.
-- [ ] Source sample corpora (mirror locally via the fetch script):
-  - Small (~20 lines): a representative `.qmd` code cell — pull from
-    the docs fixtures or construct from `highlight-python.qmd`.
-  - Medium (~500 lines): real file from a real project (e.g. a
-    stdlib module excerpt). Pin the commit hash so the corpus is
-    reproducible.
-  - Large (~5000 lines): single heavyweight file (e.g. CPython's
-    `typing.py` or similar).
-- [ ] Record provenance + commit hashes of the sample files in a
-      `benches/fixtures/PROVENANCE.md` so the numbers can be
-      reproduced later.
+- [x] Add a `benches/fetch_fixtures.sh` script — deterministic
+      (URLs pinned to release tags / git tags), resumable (skip existing
+      files whose SHA256 matches), per-file SHA256 verification,
+      cross-platform `sha256sum` / `shasum -a 256` fallback, curl
+      `--fail --location` so 404s don't land as HTML on disk.
+- [x] `.wasm` grammar modules pinned to upstream v0.25.0 releases
+      (matching quarto-highlight's `0.25` Cargo deps):
+      `tree-sitter-python.wasm`, `tree-sitter-javascript.wasm`. Digests
+      cross-checked against the GitHub release asset metadata.
+- [x] Source corpora pinned to git tags (single file per language, bench
+      slices at line boundaries):
+      - `typing.py` — python/cpython tag `v3.12.0`, `Lib/typing.py`
+        (3393 lines; covers medium + large).
+      - `lodash.js` — lodash/lodash tag `4.17.21`, `lodash.js`
+        (17209 lines; first 5000 taken as "large").
+- [x] Small inputs (~20 lines) hardcoded in the bench Rust source, not
+      sliced from the big files — rationale in PROVENANCE.md: real
+      files' first 20 lines are dominated by license/docstring headers
+      and don't exercise the grammar representatively.
+- [x] `benches/fixtures/PROVENANCE.md` committed with URLs, SHAs, line
+      counts, and the slicing scheme.
+- [x] End-to-end fetch verified: first run downloads everything, second
+      run is all-skip (no re-download).
 
 ### Phase 3 — benchmark code
 
-- [ ] **Static path**: uses the Rust-crate-provided `Language` (same
-      call as `quarto-highlight::registry`).
-- [ ] **Dynamic path**: loads the `.wasm` via `tree_sitter::WasmStore`
-      at bench-setup time; reuses the same `HighlightConfiguration`
-      construction API downstream.
-- [ ] **Four criterion benchmark groups** per (grammar, input-size):
-  - `<grammar>_<size>_parse_static`
-  - `<grammar>_<size>_parse_wasm`
-  - `<grammar>_<size>_highlight_static`
-  - `<grammar>_<size>_highlight_wasm`
-- [ ] **One-time JIT cost** reported separately (outside criterion's
-      warmup window). Measure: `WasmStore::new() + language_for() +
-      first parse of a one-line snippet`. Report in absolute ms, not
-      a ratio.
-- [ ] Bench file must fail-fast with a clear error if fixtures are
-      missing, pointing the user at `fetch_fixtures.sh`.
+- [x] **Static path** (`StaticHarness`): uses the Rust-crate-provided
+      `Language`. Mirrors `registry::Registry::highlight` — one
+      `HighlightConfiguration` built at setup, fresh `Highlighter` +
+      `Parser` per iteration. Uses production queries including the
+      JavaScript composite (`HIGHLIGHT_QUERY` + `JSX_HIGHLIGHT_QUERY`).
+- [x] **Dynamic path** (`WasmHighlightHarness`, `WasmParseHarness`):
+      loads `.wasm` via `tree_sitter::WasmStore` once at bench setup.
+      Mirrors `user_grammar::UserGrammars::highlight` — `WasmStore`
+      moves *into* the Highlighter's parser at the start of each
+      highlight call and *back out* at the end, so the move-in/move-out
+      cost is inside the timed region (that cost exists in production).
+- [x] **Four benches** per (grammar, size) inside a criterion
+      `BenchmarkGroup`: `parse/static`, `parse/wasm`, `highlight/static`,
+      `highlight/wasm`. `Throughput::Bytes(source.len())` set so
+      criterion reports MiB/s automatically.
+- [x] **Cold-start** (load + first parse, and HighlightConfiguration
+      build) measured once at bench launch with `Instant::now()`, printed
+      to stderr before any criterion iteration runs. Not a criterion
+      bench because criterion's warmup would hide the cold costs.
+- [x] Fixtures check fails fast with a clear error pointing the user
+      at `fetch_fixtures.sh` when `benches/fixtures/` is missing.
+- [x] Smoke-tested end-to-end: single `python_small/parse/static` and
+      `python_small/parse/wasm` runs produce sensible numbers
+      (~60 µs static, ~155 µs wasm — ratio on the decision-criteria
+      boundary; full run needed to draw conclusions).
 
 ### Phase 4 — run + report
 

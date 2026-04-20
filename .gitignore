@@ -28,6 +28,15 @@ ts-packages/*/*.tsbuildinfo
 q2-demos/*/dist/
 crates/wasm-quarto-hub-client/pkg/
 
+# Benchmark fixtures (fetched on demand by benches/fetch_fixtures.sh).
+# Too large + not reproducibly-named to vendor; provenance is pinned in
+# crates/quarto-highlight/benches/fixtures/PROVENANCE.md (committed).
+# Use a content glob (not a directory-ignore) so the `!`-exception for
+# PROVENANCE.md works — git can't re-include files whose parent dir is
+# ignored.
+crates/quarto-highlight/benches/fixtures/*
+!crates/quarto-highlight/benches/fixtures/PROVENANCE.md
+
 # Git worktrees
 .worktrees/
 

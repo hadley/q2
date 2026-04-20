@@ -49,6 +49,16 @@ insta.workspace = true
 serde_json.workspace = true
 hashlink = "0.11"
 quarto-source-map.workspace = true
+criterion = { version = "0.5", features = ["html_reports"] }
+
+# Run the benchmark via:
+#   cargo bench -p quarto-highlight --bench grammar_static_vs_wasm
+# Requires fixtures under `benches/fixtures/` (gitignored); fetch them
+# with `./benches/fetch_fixtures.sh`. See
+# claude-notes/plans/2026-04-20-highlighting-wasm-benchmark.md.
+[[bench]]
+name = "grammar_static_vs_wasm"
+harness = false
 
 [lints]
 workspace = true
