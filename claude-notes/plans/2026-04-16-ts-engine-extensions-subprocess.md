@@ -14,36 +14,43 @@ Implement TypeScript engine extensions in q2 using a **Deno subprocess** archite
 
 ### Shared subprocess lifecycle (one Deno process per project render)
 
-All TS engine extensions share one Deno subprocess. Each engine is loaded
-via a separate `Init` message. All other messages carry `engine: "<name>"`
-for routing.
+All TS engine extensions share one Deno subprocess. Engine lifecycle in the
+subprocess is **two-step**: `LoadEngine` runs the engine module's `import()`
+and exposes the discovery surface (cheap); `LaunchEngine` calls
+`engine.launch(context)` and produces the `ExecutionEngineInstance` (engine
+cost). Discovery messages need only `LoadEngine`; instance methods need
+`LaunchEngine`. All non-lifecycle messages carry `engine: "<name>"` for
+routing.
 
 ```
 q2 (Rust)                              engine-host (shared Deno subprocess)
 ─────────                              ────────────────────────────────────
-spawn deno engine-host-deno.js ─────→  start, wait for init messages
-                                       
-send: { type: "init",        ──────→  load julia-engine.js
-        enginePath: "julia..." }       call engine.init(quartoAPI), engine.launch(ctx)
-recv: { type: "ready",       ←──────  engine "julia" loaded
-        engineMeta: { name: "julia", ... } }
+spawn deno engine-host-deno.js ─────→  start, wait for messages
 
-send: { type: "init",        ──────→  load marimo-engine.js
-        enginePath: "marimo..." }      call engine.init(quartoAPI), engine.launch(ctx)
-recv: { type: "ready",       ←──────  engine "marimo" loaded
-        engineMeta: { name: "marimo", ... } }
+send: { type: "loadEngine",  ──────→  await import("julia-engine.js")
+        enginePath: "julia..." }       call engine.init(quartoAPI) if present
+recv: { type: "loaded",      ←──────  return discovery surface
+        discovery: { name: "julia", validExtensions: [...], ... } }
 
-send: { type: "claimsLanguage", ───→  route to julia instance
+send: { type: "claimsLanguage", ───→  route to julia discovery (no launch)
         engine: "julia",               call julia.claimsLanguage("julia")
         language: "julia" }
 recv: { type: "claimsLanguageResult", ←── return result
         result: 1 }
 
+send: { type: "launchEngine", ─────→  call julia.launch(context)
+        engine: "julia",               (Julia daemon starts here, ~5s)
+        context: { ... } }
+recv: { type: "launched",    ←──────  return instance metadata
+        instance: { canFreeze: true, generatesFigures: true } }
+
 send: { type: "execute",     ──────→  route to julia instance
-        engine: "julia",               call julia.execute(opts)
-        options: { ... } }
-recv: { type: "executeResult", ←────  return ExecuteResult
-        result: { markdown, supporting, ... } }
+        engine: "julia",               call julia.execute(opts), then
+        options: { ... } }             julia.dependencies(...) inline if
+                                       result has engineDependencies
+recv: { type: "executeResult", ←────  return q2-shaped result with
+        result: { markdown, ...,        htmlDependencies (resolved)
+                  htmlDependencies: [...] } }
 
 send: { type: "shutdown" }   ──────→  clean up all engines, exit
 ```
@@ -95,29 +102,19 @@ All messages are JSON objects, one per line on stdin/stdout. Each has a `type` f
 
 **Rust → Deno (stdin):**
 ```typescript
-// Initialize the engine host with context and engine module path
-{ type: "init", enginePath: string, context: EngineHostContext }
+// Two-step lifecycle
+{ type: "loadEngine", enginePath: string }                     // cheap: import()
+{ type: "launchEngine", engine: string, context: EngineHostContext }  // engine-cost: launch()
 
-// Discovery queries
-{ type: "claimsLanguage", language: string, firstClass?: string }
-{ type: "claimsFile", file: string, ext: string }
+// Discovery (only requires loadEngine)
+{ type: "claimsLanguage", engine: string, language: string, firstClass?: string }
+{ type: "claimsFile", engine: string, file: string, ext: string }
 
-// File conversion (non-QMD files only — engine reads its native format)
-{ type: "markdownForFile", file: string }
-
-// Execution (q2 provides pre-extracted metadata and source_map)
-{ type: "execute", options: TsExecuteOptions }
-
-// Post-execute
-{ type: "dependencies", options: TsDependenciesOptions }
-{ type: "postprocess", options: TsPostProcessOptions }
-{ type: "postRender", file: TsRenderResultFile }
-
-// Queries
-{ type: "filterFormat", source: string, options: TsRenderOptions, format: TsFormatInfo }
-{ type: "canKeepSource", target: TsExecutionTarget }
-{ type: "intermediateFiles", input: string }
-{ type: "executeTargetSkipped", target: TsExecutionTarget, format: TsFormatInfo }
+// Instance methods (require launchEngine)
+{ type: "markdownForFile", engine: string, file: string }
+{ type: "partitionedMarkdown", engine: string, file: string, format?: TsFormatInfo }
+{ type: "execute", engine: string, options: TsExecuteOptions }
+{ type: "intermediateFiles", engine: string, input: string }
 
 // Lifecycle
 { type: "shutdown" }
@@ -125,44 +122,40 @@ All messages are JSON objects, one per line on stdin/stdout. Each has a `type` f
 
 **Deno → Rust (stdout):**
 ```typescript
-// Initialization response
-{ type: "ready", engineMeta: { name, canFreeze, generatesFigures, validExtensions } }
+// Lifecycle responses
+{ type: "loaded",   discovery: { name, validExtensions, hasPartitionedMarkdown } }
+{ type: "launched", instance:  { canFreeze, generatesFigures } }
 
-// Discovery responses (separate types for language vs file claims)
+// Discovery responses
 { type: "claimsLanguageResult", result: number | null }  // null=no claim, 1=default, negative=low priority. Harness converts: false→null, true→1, number→Math.trunc() to i32
 { type: "claimsFileResult", result: boolean }
 
-// File conversion response (includes source_map for provenance back to original file)
+// Instance method responses
 { type: "markdownForFileResult", result: { value: string, fileName?: string, sourceMap: TsSourceMapEntry[] } }
-
-// Execution response
-{ type: "executeResult", result: TsExecuteResult }
-
-// Post-execute responses
-{ type: "dependenciesResult", result: TsDependenciesResult }
-{ type: "postprocessResult" }
-{ type: "postRenderResult" }
-
-// Query responses
-{ type: "filterFormatResult", result: TsFormatInfo }
-{ type: "canKeepSourceResult", result: boolean }
+{ type: "partitionedMarkdownResult", result: TsPartitionedMarkdown }
+{ type: "executeResult", result: TsExecuteResult }       // includes resolved htmlDependencies
 { type: "intermediateFilesResult", result: string[] | undefined }
-{ type: "executeTargetSkippedResult" }
 
 // Errors
 { type: "error", message: string, stack?: string }
 ```
 
-**Optional protocol message:**
-- `partitionedMarkdown()` — **also on Rust `ExecutionEngine` trait** (Jupyter
-  needs it for ipynb-filters). Default impl: `partition(markdownForFile(file).value)`.
-  See [ipynb-filters research plan](2026-04-23-ipynb-filters-and-engine-partitioning.md).
-
-**Harness-internal** (not protocol messages):
+**Harness-internal** (not protocol messages, never reach the Rust side):
 - `target()` — the harness checks if the TS engine implements it, calls it
   if so, uses the result (including opaque `data` cookie like kernelspec) to
   build `ExecutionTarget` for `execute()`. All Deno-side. Falls back to
   constructing from `TsExecuteOptions` fields.
+- `dependencies()` — Q1's deferred-deps resolution. The harness folds it
+  into the `execute` round-trip: when an engine returns `engineDependencies`,
+  the harness immediately calls `engine.dependencies(...)`, materializes
+  files to `lib_dir`, and returns a q2-shaped `htmlDependencies` array on
+  the `executeResult`. q2 receives the resolved form, not the deferred map.
+
+**Deferred until q2 grows callers** (no q2 caller exists yet, so neither a
+trait method nor a protocol message is added now):
+- `filterFormat`, `executeTargetSkipped`, `postprocess`, `canKeepSource`,
+  `postRender`. When added, they'll appear at both layers (trait method +
+  protocol message) using q2-native types.
 
 **Not in protocol:**
 - `run()` — interactive mode, deferred to future plan
@@ -171,7 +164,8 @@ See Plan 1a for the full protocol type definitions and rationale.
 
 ### TsExecuteResult
 
-The execution response maps to q2's `ExecuteResult` plus additional fields from Quarto 1's `ExecuteResult`:
+The execution response is the **q2-shaped** form, after the harness has folded
+in `engine.dependencies()` resolution:
 
 ```typescript
 interface TsExecuteResult {
@@ -183,20 +177,39 @@ interface TsExecuteResult {
     beforeBody: string[];
     afterBody: string[];
   };
-  postProcess?: boolean;
-  preserve?: Record<string, string>;      // HTML chunks to protect from Pandoc
-  engineDependencies?: Record<string, Array<unknown>>; // widget deps for later resolution
-  pandoc?: Record<string, unknown>;       // pandoc options to merge
+  needsPostprocess: boolean;
+  // Resolved by the harness from engineDependencies + dependencies():
+  // each entry has files already on disk (lib_dir) and absolute paths.
+  htmlDependencies: Array<{ name: string; stylesheets: string[]; scripts: string[] }>;
 }
 ```
 
-**Field rationale:** The Julia engine (our validation target) populates `preserve`, `engineDependencies`, `pandoc`, and `includes` via `quarto.jupyter.toMarkdown()`. These fields are essential for interactive outputs:
-- `preserve` + `postProcess`: raw HTML (widgets, DataFrames) replaced with placeholders before Pandoc, restored after
-- `engineDependencies`: Jupyter widget CSS/JS deps, resolved later into `PandocIncludes`
-- `pandoc`: format-specific pandoc options from `toMarkdown()`
-- `includes`: immediate CSS/JS includes (alternative to deferred `engineDependencies`)
+**What the harness collapses:** Q1's `engine.execute()` returns a deferred
+`engineDependencies: Record<string, Array<unknown>>` map plus a separate
+`dependencies(opts)` callback that resolves it into `PandocIncludes`-style
+data. The harness, on the TS side, calls `dependencies()` itself when
+`engineDependencies` is present, materializes widget files to `lib_dir`, and
+emits `htmlDependencies` in the q2-native shape (which mirrors q2's existing
+`HtmlDependency` type used by Lua filters). q2 receives only the resolved
+form. Engines that don't implement `dependencies()` but return
+`engineDependencies` get a diagnostic and an empty `htmlDependencies`.
 
-q2's `ExecuteResult` struct currently has `includes` and `needs_postprocess` but not `preserve`, `engineDependencies`, or `pandoc`. These will be added to the Rust struct as part of Plan 1a. `metadata` (from Quarto 1's `ExecuteResult`) is NOT included — the Julia engine doesn't populate it.
+**Deferred Q1 fields** — not currently on `TsExecuteResult` because q2 has
+no consumer:
+- `preserve` + `postProcess` — would require a post-Pandoc HTML restore
+  stage in q2.
+- `pandoc` — format-affecting options to merge; conflates with the q2
+  format pipeline, which is upstream of execute.
+When q2 grows the consumers, the harness will translate from Q1's shapes
+into q2-native fields. See `claude-notes/plans/2026-04-18-html-js-deps-design.md`
+for the broader JS-deps story.
+
+**`html_dependencies` on q2's `ExecuteResult` struct** is the q2-native
+landing site (Plan 1a Phase 3). It reuses the existing
+`quarto-core::dependency::HtmlDependency` type — same producer-side shape
+that Lua filters already emit, same `store_html_dependencies` consumer path
+in `EngineExecutionStage`. `metadata` (from Quarto 1's `ExecuteResult`) is
+NOT included — the Julia engine doesn't populate it.
 
 **Note on TsExecuteOptions:** q2 provides pre-extracted `metadata` (from the
 AST) and a `source_map` (byte-range entries from Plan 0's SourceInfo) in the
@@ -206,11 +219,15 @@ calls `target()` or `partitionedMarkdown()`. See Plan 1a for details.
 
 **Logs (stderr):** Engine extensions write logs to stderr. The `quarto.console.*` methods write to stderr with level prefixes so q2 can parse and display them. Engine's own `Deno.stdout.writeSync` calls are redirected to stderr (the harness reassigns stdout).
 
-### EngineHostContext (sent once at init)
+### EngineHostContext (sent with each LaunchEngine)
 
 This is a q2 invention — Quarto 1 engines run in-process and don't need serialized
 context. `EngineHostContext` carries only static/global and project-level info.
 Per-document and per-format info arrives in per-call messages (`TsExecuteOptions`, etc.).
+
+Sent **once per engine launch**, not once per subprocess. In practice all
+engines in a project render share the same context, but the protocol doesn't
+enforce identity.
 
 In Quarto 1, `QuartoAPI` is a global singleton with mostly stateless utility
 functions (format helpers take `Format` as parameter, not global state). The

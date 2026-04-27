@@ -69,23 +69,67 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
 
 - [ ] **Must dispatch all message types** from the protocol (matching Plan 1a's
   `ToEngine` enum exactly):
-    - `init` → load engine, call `engine.init(quartoAPI)`, call `engine.launch(context)`, return `ready`
-    - `claimsLanguage` / `claimsFile` → call discovery methods on loaded engine
-    - `markdownForFile` → call `instance.markdownForFile(file)` (non-QMD files only)
-    - `partitionedMarkdown` → call `instance.partitionedMarkdown(file, format?)` if
-      implemented; else fallback to `partition(markdownForFile(file).value)`
-    - `execute` → call `instance.target()` if implemented (harness-internal),
-      then construct `ExecutionTarget` from target result or `TsExecuteOptions` fields
-      (source_path, input text wrapped as MappedString, pre-extracted metadata),
-      construct `Format` from `TsFormatInfo`, call `instance.execute(options)`
-    - `filterFormat` → call `instance.filterFormat(source, options, format)` if implemented
-    - `executeTargetSkipped` → call `instance.executeTargetSkipped(target, format)` if implemented
-    - `dependencies` → call `instance.dependencies(options)`
-    - `postprocess` → call `instance.postprocess(options)`
-    - `postRender` → call `instance.postRender(file)` if implemented
-    - `canKeepSource` → call `instance.canKeepSource(target)` if implemented
-    - `intermediateFiles` → call `instance.intermediateFiles(input)` if implemented
-    - `shutdown` → clean up, exit
+    - `loadEngine` → `await import(toFileUrl(enginePath))`, validate exports,
+      call `engine.init(quartoAPI)` if implemented, store the
+      `ExecutionEngineDiscovery` object keyed by engine name. Return
+      `loaded` with `LoadEngineResult` (name, validExtensions,
+      hasPartitionedMarkdown).
+    - `launchEngine` → call `engine.launch(context)`, store the resulting
+      `ExecutionEngineInstance`. Return `launched` with `LaunchEngineResult`
+      (canFreeze, generatesFigures).
+    - `claimsLanguage` / `claimsFile` → call discovery methods on the loaded
+      engine. Engine must be loaded; not required to be launched.
+    - `markdownForFile` → call `instance.markdownForFile(file)` (non-QMD files
+      only); serialize the MappedString result with `source_map` for
+      `markdownForFileResult`. Engine must be launched.
+    - `partitionedMarkdown` → call `instance.partitionedMarkdown(file, format?)`
+      if implemented; else fall back to
+      `partition(markdownForFile(file).value)`. Engine must be launched.
+    - `execute` → see below for the dependencies-folding flow. Engine must
+      be launched.
+    - `intermediateFiles` → call `instance.intermediateFiles(input)` if
+      implemented; else return `undefined`. Engine must be launched.
+    - `shutdown` → clean up, exit.
+
+  Discovery messages without a prior `loadEngine` for that engine, or
+  instance messages without a prior `launchEngine`, return an `error` with
+  a clear message. (Rust side guards against this via the `TsEngine` state
+  machine, but the harness validates defensively.)
+
+- [ ] **Lifecycle methods deliberately NOT on the protocol.** Q1's
+    `filterFormat`, `executeTargetSkipped`, `postprocess`, `canKeepSource`,
+    `postRender`, and `dependencies` are not protocol messages. The harness
+    does NOT dispatch them as top-level messages. `dependencies` is folded
+    into `execute` (see the next item). The other Q1 lifecycle hooks have
+    no q2 caller and are deferred — when q2 grows callers, they'll appear
+    here as new message types.
+
+- [ ] **Execute dispatch with dependencies folding:**
+    1. Call `instance.target()` if implemented (harness-internal), passing
+       a reconstructed `MappedString`. Use its result (including the opaque
+       `data` cookie like Jupyter's kernelspec) to build the
+       `ExecutionTarget` for `execute()`. If not implemented, construct
+       `ExecutionTarget` from `TsExecuteOptions` fields (source_path, input
+       wrapped as MappedString, pre-extracted metadata).
+    2. Construct Q1's `Format` object from `TsFormatInfo`.
+    3. Call `instance.execute(options)`, get back an `ExecuteResult` in
+       Q1's shape.
+    4. **If the result has `engineDependencies` and the engine implements
+       `dependencies()`, call it now**, on the TS side, before responding.
+       Pass the format and `lib_dir` (which q2 always provides). The
+       engine writes any required widget files to `lib_dir` and returns
+       resolved `PandocIncludes`-style data.
+    5. Translate the resolved deps into a q2-shaped
+       `htmlDependencies: Array<{name, stylesheets, scripts}>` array. Each
+       entry's `stylesheets` and `scripts` are absolute file paths
+       (already on disk).
+    6. Build `TsExecuteResult` with `htmlDependencies` populated; drop
+       `engineDependencies`, `preserve`, and `pandoc` (deferred).
+    7. Send `executeResult`.
+
+    Engines that don't implement `dependencies()` but return
+    `engineDependencies` get a diagnostic on stderr and an empty
+    `htmlDependencies` array.
 
 - [ ] **`target()` is harness-internal**, not a protocol message. Before
     calling `execute()`, the harness checks if the engine implements
@@ -100,12 +144,16 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
     If not, fall back to `partition(markdownForFile(file).value)` — calls
     `markdownForFile` first (handles percent/spin conversion), then partitions.
 
-- [ ] For the `execute` dispatch, the harness constructs `Format` from
-    `TsFormatInfo` and bridges q2's data to the shapes the engine expects.
-
-- [ ] For optional methods (`filterFormat`, `executeTargetSkipped`, `canKeepSource`,
-    `intermediateFiles`, `postRender`, `run`): if the engine doesn't implement them,
-    return sensible defaults (pass-through format, true, empty list, void).
+- [ ] **SIGINT handler for cancellation.** Install a Deno signal listener
+    (`Deno.addSignalListener("SIGINT", handler)`) that calls
+    `AbortController.abort()` on the in-flight engine Promise. The current
+    request unwinds (cooperatively, if the engine respects AbortController)
+    and the harness sends an `error` response with message "Operation
+    cancelled". Hard-deadlocked engines in synchronous JS code can't be
+    preempted; the Rust side will SIGKILL after the grace window. On
+    Windows, signal-based cancellation may not work; the Rust side will
+    skip directly to kill on Windows in v1 (see Plan 1a Phase 2 Windows
+    note).
 
 ### Phase 3: Supporting modules
 
@@ -267,8 +315,16 @@ if two people are available, and the separation naturally reflects the
 - [ ] `@quarto/engine-host-deno` package exists with package.json,
   esbuild.config.mjs, tsconfig
 - [ ] Harness dispatches every protocol message type from Plan 1a's `ToEngine`
-  enum; optional engine methods fall back to sensible defaults when absent
+  enum (`LoadEngine`, `LaunchEngine`, `Shutdown`, `ClaimsLanguage`,
+  `ClaimsFile`, `MarkdownForFile`, `PartitionedMarkdown`, `Execute`,
+  `IntermediateFiles`)
+- [ ] Two-step lifecycle works: `LoadEngine` produces a discovery surface
+  without launching; `LaunchEngine` produces an instance; messages requiring
+  the wrong state return a clear error
 - [ ] `target()` handled as harness-internal (never reaches the protocol)
+- [ ] `dependencies()` folded into `execute`: harness calls it when
+  `engineDependencies` is present, materializes files, returns q2-shaped
+  `htmlDependencies` on `executeResult`
 - [ ] `partitionedMarkdown` falls back to `partition(markdownForFile(...))`
   when the engine doesn't override it
 - [ ] MappedString rehydration from `source_map` works end-to-end — a
@@ -276,6 +332,12 @@ if two people are available, and the separation naturally reflects the
   correct file and offset even through include boundaries
 - [ ] MappedString serialization for `markdownForFile` responses is
   implemented and round-trips through the Rust side
+- [ ] SIGINT handler is installed; cancellation arrives via signal,
+  AbortController unwinds the in-flight Promise, harness responds with a
+  cancellation error before the Rust grace window expires
+- [ ] Lifecycle methods that are NOT on the protocol (`filterFormat`,
+  `executeTargetSkipped`, `postprocess`, `canKeepSource`, `postRender`)
+  are simply not dispatched — the harness has no top-level handler for them
 - [ ] `denoHost: PlatformHost` in place; `quarto-api.ts` stub returns a
   QuartoAPI object where every namespace throws "not yet implemented"
   (replaced by Plans 2 and 3)

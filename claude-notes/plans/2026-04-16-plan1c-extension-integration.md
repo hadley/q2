@@ -29,6 +29,11 @@ Parse `_extension.yml` for engine contributions, build TS extensions into bundle
 
 Following Quarto 1's approach: engine extensions are **built** (bundled from TS to a single JS file) before execution. At runtime, q2 loads the bundled `.js` file — no import map or TS transpilation needed at execution time.
 
+**Build model: explicit, never auto.** Engine extension `.js` bundles are
+produced by the author running `quarto build-ts-extension` and committed to
+the repo. q2 never runs `deno bundle` during render. Missing bundles fail
+loudly, pointing the user to the build command. Aligns with Quarto 1.
+
 - [ ] Add `engines` field to the `Contributes` struct in `crates/quarto-core/src/extension/types.rs`:
   ```rust
   /// Engine contributions: paths to TS engine modules or engine name
@@ -40,18 +45,21 @@ Following Quarto 1's approach: engine extensions are **built** (bundled from TS 
   /// An engine contributed by an extension.
   #[derive(Debug, Clone)]
   pub enum EngineContribution {
-      /// An external engine module (.ts source or .js bundle).
+      /// An external engine module (pre-built .js bundle).
       /// Absolute path (resolved during read_extension).
       External {
           path: PathBuf,
           /// Static hints: languages this engine might claim (e.g., ["julia"]).
-          /// Used to skip launching the Deno subprocess when no code blocks
-          /// match. Empty = no hint, always consult engine dynamically.
-          languages: Vec<String>,
+          /// `None`: not declared in _extension.yml — fall back to dynamic
+          /// claim, with a warning suggesting the author add hints.
+          /// `Some(empty)`: explicitly "claims no languages" — silent, no
+          /// dynamic call.
+          /// `Some(non-empty)`: pre-filter; only consult engine dynamically
+          /// if a candidate language is in the list.
+          languages: Option<Vec<String>>,
           /// Static hints: file extensions this engine might claim (e.g., [".jl"]).
-          /// Used to skip launching the subprocess when the input file doesn't
-          /// match. Empty = no hint, always consult engine dynamically.
-          file_extensions: Vec<String>,
+          /// Same three-state semantics as `languages`.
+          file_extensions: Option<Vec<String>>,
       },
       /// A bare engine name string — reordering hint that moves a
       /// previously registered engine to higher priority.
@@ -61,26 +69,41 @@ Following Quarto 1's approach: engine extensions are **built** (bundled from TS 
   This extends Quarto 1's schema: `contributes.engines` accepts both
   objects with a `path` property (creating new engines) and bare strings
   (reordering hints). The `languages` and `file-extensions` fields are
-  q2 additions — optional static hints that let q2 skip launching the
-  Deno subprocess when the engine is clearly irrelevant (e.g., a project
-  with only `{python}` blocks doesn't need to launch the Julia engine).
-  If omitted, q2 falls back to always consulting the engine dynamically.
+  q2 additions — optional static hints that let q2 skip loading the
+  engine module when it is clearly irrelevant (e.g., a project with only
+  `{python}` blocks doesn't need to load the Julia engine).
 
 - [ ] Add `engines` parsing in `parse_contributes()` in `crates/quarto-core/src/extension/read.rs`:
   - Handle array of strings (reordering hints → `EngineContribution::Reorder`)
     and objects with `path` key (resolve to absolute paths relative to ext_dir
-    → `EngineContribution::External`)
-  - For object entries, also read optional `languages` (array of strings) and
-    `file-extensions` (array of strings). These are static hints for pre-filtering.
-  - Include `engines` in the "at least one sub-field" validation check
+    → `EngineContribution::External`).
+  - For object entries, distinguish field-absent from field-present-with-empty-list
+    when reading `languages` and `file-extensions`. Map to `Option<Vec<String>>`:
+    `None` if the YAML key was absent; `Some(vec![])` if present as `[]`;
+    `Some(...)` if present and non-empty.
+  - **Validate `path` ends in `.js`.** If a user writes `path: src/engine.ts`,
+    fail at extension-load with: `Engine extension '{name}' references TS
+    source ('{path}'); only bundled .js files are loadable. Run 'quarto
+    build-ts-extension' to produce {expected_js_path} and update _extension.yml.`
+    The runtime subprocess uses `deno run --allow-all <engine-host.js>` with no
+    import map; a raw `.ts` path would fail to resolve `@quarto/types` and
+    other engine-extension imports.
+  - **Emit a warning per `External` entry that has missing hints.** If
+    `languages` and/or `file_extensions` are `None`, emit a single
+    `DiagnosticMessage::warning` per extension naming exactly which fields
+    are missing, the extension's path, and a snippet showing what to add to
+    `_extension.yml`. Suggest `[]` to silence the warning if the engine
+    genuinely claims none. The warning fires at extension-discovery time
+    (once per render). Reorder entries don't trigger the warning.
+  - Include `engines` in the "at least one sub-field" validation check.
   - This supersedes Phase 8 of the extensions grand plan
-    (`claude-notes/plans/2026-03-16-extensions-grand-plan.md`)
+    (`claude-notes/plans/2026-03-16-extensions-grand-plan.md`).
 
 - [ ] Define extension YAML schema for engines, extending Quarto 1's schema:
   ```yaml
   contributes:
     engines:
-      - path: julia-engine.js     # required: path to bundled JS
+      - path: julia-engine.js     # required: path to bundled JS (must end in .js)
         languages: ["julia"]      # optional: languages this engine might claim
         file-extensions: [".jl"]  # optional: file extensions this engine might claim
       - jupyter                   # string form: reordering hint
@@ -93,36 +116,50 @@ Following Quarto 1's approach: engine extensions are **built** (bundled from TS 
   **q2 extension:** The `languages` and `file-extensions` fields are new to q2.
   They are conservative supersets — they list what the engine *might* claim.
   The dynamic `claimsLanguage`/`claimsFile` functions in the TS engine are the
-  precise check. Static hints avoid launching the Deno subprocess when the engine
-  is clearly irrelevant. Extension authors are incentivized to declare them for
-  faster project scans. If omitted, the subprocess is always consulted.
+  precise check. Static hints let q2 skip loading the engine module when the
+  engine is clearly irrelevant. **Authors who omit hints get a warning** at
+  extension-discovery time pointing them to the YAML changes that would silence
+  it. `[]` is a valid declaration of "claims none" — q2 trusts and skips.
 
   The Julia engine's `_extension.yml` uses `- path: julia-engine.js` (pointing to
   the pre-built bundle). The engine's name comes from the module's `name` property
   at runtime, not from the YAML.
 
-  In q2, the `path` can point to either the `.ts` source (build step produces `.js`) or a pre-built `.js` bundle. Discovery queries (claimsLanguage, claimsFile) are handled dynamically by the subprocess.
-- [ ] Implement engine extension build step:
-  - Provide an import map (`resources/extension-build/import-map.json`) that resolves:
+  In q2, `path` **must** point to a pre-built `.js` bundle. q2 validates this at
+  extension parse time and rejects `.ts` references with an actionable error.
+
+- [ ] Provide build assets:
+  - Import map (`resources/extension-build/import-map.json`) that resolves:
     - `@quarto/types` → our type definitions (`.d.ts`, erased during bundling)
     - `"path"` → `jsr:@std/path`
     - `"fs/exists"` → `jsr:@std/fs/exists`
     - `"encoding/base64"` → `jsr:@std/encoding/base64`
-  - Provide a `deno.json` config pointing to the import map
-  - Use `deno bundle --config=<deno.json> <entry.ts>` to produce a single `.js` file
-  - Output the bundle to `_extensions/{name}/{stem}.js`
-  - This mirrors Quarto 1's `quarto call build-ts-extension` command
-- [ ] Implement a `quarto build-ts-extension` subcommand (or integrate into existing build pipeline). CLI subcommands are defined using `clap` in `crates/quarto/src/main.rs` — add a new variant to the `Commands` enum, create a handler module in `crates/quarto/src/commands/`, and add the match arm in `main()`.
+  - Deno config (`resources/extension-build/deno.json`) pointing to the import map.
+
+- [ ] Implement a `quarto build-ts-extension` subcommand. CLI subcommands are
+  defined using `clap` in `crates/quarto/src/main.rs` — add a new variant to
+  the `Commands` enum, create a handler module in `crates/quarto/src/commands/`,
+  and add the match arm in `main()`. Behavior:
+  - Optional path argument; defaults to cwd-detected `_extension.yml`.
+  - Reads the TS entry by convention (e.g., `src/<name>.ts` adjacent to
+    `_extension.yml`).
+  - Runs `deno bundle --config=resources/extension-build/deno.json <entry.ts>`,
+    writing the output to the location referenced by `path` in `_extension.yml`.
+  - This mirrors Quarto 1's `quarto call build-ts-extension`.
+  - Extension authors run this after editing TS source. q2 never runs it
+    during render.
+
 - [ ] Scan `_extensions/` for engine contributions during project initialization.
   **Quarto 1 reference:** `resolveEngineExtensions()` in `src/project/project-context.ts` discovers extensions with `contributes.engines`, merges them into `projectConfig.engines`. Then `resolveEngines()` in `src/execute/engine.ts` imports and registers them.
+
 - [ ] For each discovered engine:
-  1. Check if a bundled `.js` exists (built output)
-  2. If not, error with a clear message: "Engine extension '{name}' has no
-     bundled .js file. Run `quarto build-ts-extension` in the extension
-     directory to build it." No auto-building — matching Quarto 1's contract
-     where extension authors build/bundle and check in the .js artifact.
-  3. Create a `TsEngine` instance pointing to the bundled `.js`
-  4. Register it in the `EngineRegistry`
+  1. Check if the bundled `.js` referenced by `path` exists.
+  2. If not, fail extension load with: `Engine extension '{name}' has no
+     bundled .js file at {expected_path}. Run 'quarto build-ts-extension' in
+     {ext_dir} to build it.` No auto-building.
+  3. Create a `TsEngine` instance pointing to the bundled `.js`, with the
+     parsed `language_hints` / `file_extension_hints` (Option<Vec<String>>).
+  4. Register it in the `EngineRegistry`.
 - [ ] Support `_quarto.yml` `engines:` list for ordering. Following Quarto 1's model:
   1. Extension-contributed engines are appended to `projectConfig.engines`
   2. Engines listed explicitly in `_quarto.yml` `engines:` come first (higher priority on ties)
@@ -132,6 +169,13 @@ Following Quarto 1's approach: engine extensions are **built** (bundled from TS 
 - [ ] Support `engine: julia` in document YAML triggering the extension engine
 - [ ] Write test: fixture extension directory → build → engine registered and detectable
 - [ ] Write test: `_quarto.yml` `engines:` list controls ordering
+- [ ] Write test: extension with `path: src/engine.ts` → parse fails with
+  actionable error pointing to `quarto build-ts-extension`
+- [ ] Write test: extension with missing `.js` bundle → registration fails
+  with actionable error
+- [ ] Write tests for the missing-hints warning, all three combinations:
+  both fields missing, only `languages` missing, only `file-extensions`
+  missing. Verify `Some(vec![])` is silent.
 
 ### Phase 2: Engine detection rewrite + registry migration
 
@@ -204,15 +248,25 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
 - [ ] **Create `EngineClaimsFileStage`** — a new `LoadedSource → LoadedSource` pipeline
   stage inserted before `ParseDocumentStage` in `build_html_pipeline_stages()`.
   This stage:
-  1. Gets the file extension from `LoadedSource.path`
-  2. For each engine in `ctx.registry` (in order), calls `claims_file(file, ext)`
-  3. If an engine claims the file, calls `markdown_for_file(file)` to get QMD text
-  4. Replaces `LoadedSource.content` with the QMD bytes and `source_type` with `Qmd`
-  5. Stores `ctx.claimed_engine_name = Some(engine.name().to_string())`
-  6. Converts the returned `TsMappedStringWithMap.source_map` entries to a
-     `SourceInfo::Concat` for source provenance tracking
-  7. If no engine claims the file, passes through unchanged (the common case for `.qmd`)
-  For TS engines, this lazily spawns the Deno subprocess on first `claimsFile` query.
+  1. Gets the file extension from `LoadedSource.path`.
+  2. For each engine in `ctx.registry` (in order), calls `claims_file(file, ext)`.
+     For TS engines, the static-hint pre-filter in `TsEngine::claims_file`
+     short-circuits engines whose hints don't match the extension — no
+     subprocess load for those.
+  3. If an engine claims the file, calls
+     `markdown_for_file(file, &ctx.runtime)` to get the QMD text and a
+     `SourceInfo` mapping it back to the original (the trait method returns
+     `(String, SourceInfo)` natively — no protocol-type stitching at this
+     layer).
+  4. Replaces `LoadedSource.content` with the QMD bytes and `source_type`
+     with `Qmd`; carries the returned `SourceInfo` through to a place where
+     `ParseDocumentStage` can attach it to the parsed AST (so engine error
+     positions in the converted QMD trace back to the original `.jl`/`.py`).
+  5. Stores `ctx.claimed_engine_name = Some(engine.name().to_string())`.
+  6. If no engine claims the file, passes through unchanged (the common case for `.qmd`).
+  For TS engines that survive the static-hint filter, this lazily spawns the
+  Deno subprocess + sends `LoadEngine` (then `LaunchEngine` if the engine
+  claims) on first need.
   **WASM note:** A future plan will need to include this stage in the WASM pipeline
   (built-in engines may eventually claim `.ipynb` etc. without Deno).
 
@@ -343,10 +397,15 @@ but is a natural follow-on.
 
 - [ ] Extension discovery finds engine extensions in `_extensions/`
 - [ ] Both string (reordering) and object (new engine) forms parsed from `contributes.engines`
+- [ ] `path` validation: `.js` accepted; `.ts` rejected with actionable error
+- [ ] `EngineContribution::External` uses `Option<Vec<String>>` for hints; YAML field-absent vs explicit `[]` are distinguished
+- [ ] Missing-hints warning fires once per extension at discovery time, naming the missing field(s) and showing the YAML snippet to add
+- [ ] No auto-build during render; missing `.js` bundle fails with actionable error pointing to `quarto build-ts-extension`
+- [ ] `quarto build-ts-extension` subcommand exists and produces a working bundle
 - [ ] `_quarto.yml` `engines:` list controls engine ordering
 - [ ] `EngineRegistry` lives in `StageContext`, populated with extension engines
 - [ ] `KNOWN_ENGINES` constant removed; detection uses registry dynamically
-- [ ] `EngineClaimsFileStage` runs before `ParseDocumentStage`, claims non-QMD files
+- [ ] `EngineClaimsFileStage` runs before `ParseDocumentStage`, claims non-QMD files; calls trait's `markdown_for_file` (q2-native return type) and carries the returned `SourceInfo` through to the parsed AST
 - [ ] `claimed_engine_name` propagates from pre-parse stage to `EngineExecutionStage`
 - [ ] 4-phase engine detection works: file extension → YAML → language scan → Jupyter fallback (unclaimed langs) / markdown (no code)
 - [ ] Echo engine integration test passes end-to-end
