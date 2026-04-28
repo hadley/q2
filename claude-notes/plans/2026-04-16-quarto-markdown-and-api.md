@@ -414,6 +414,27 @@ referenced by the import map.
   - `EngineProjectContext`
 - [ ] For compatibility with Quarto 1 extensions: our type names should match
   Quarto 1's.
+- [ ] **Document the state-machine init() timing in the
+  `ExecutionEngineDiscovery.init` jsdoc.** Plan 1b introduces a
+  q2-specific lifecycle deviation from Q1: the QuartoAPI is built once
+  at `loadEngine` over a shared `HostState`, but its
+  context-dependent methods are gated until the first `launchEngine`.
+  Update the `init?` jsdoc to spell out:
+  - When `init()` runs (during `loadEngine` handling, after the
+    module's exports are validated).
+  - What's available immediately (pure namespaces — `text`,
+    `markdownRegex`, `console`, `crypto` — and host-only namespaces —
+    `mappedString`, most of `path`, most of `system`).
+  - What's gated until `launchEngine` (`path.runtime`,
+    `path.resource`, `system.pandoc`, and `format.*` when called
+    without an explicit format argument).
+  - The contract that engines may NOT access `quarto.*` at module
+    top-level — only from inside methods.
+  - That `init()` is sync per Q1's contract, but the harness `await`s
+    its return defensively, so an `async init()` works correctly.
+  - That throwing/rejecting from `init()` is a fatal load failure.
+  Cross-reference Plan 1b's "Engine API contract" section as the
+  canonical source for the gated/available method table.
 - [ ] Create `resources/extension-build/import-map.json`:
   ```json
   {
@@ -526,4 +547,8 @@ its existing shape but providers delegate to `@quarto/api` submodules.
 - [ ] `fromSourceMap` in engine-host-deno reconstructs provenance from
   byte-range entries
 - [ ] `@quarto/types` definitions in place for engine extension imports
+- [ ] `ExecutionEngineDiscovery.init` jsdoc documents the q2 state-machine
+  timing (loadEngine call site, available-immediately vs. gated-until-launch
+  namespaces, module-top-level prohibition, sync/defensive-await behavior,
+  load-failure-on-throw)
 - [ ] All tests pass

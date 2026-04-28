@@ -226,10 +226,13 @@ not a Q1-style global. The contract:
   methods (`init`, `claimsLanguage`, `claimsFile`, `launch`,
   `execute`, etc.).
 
-- **`init()` is sync.** Returns `void`. Throwing is a fatal load
-  failure (the harness sends `error` for the `loadEngine` message
-  and the engine never enters the registry). Async setup belongs in
-  `launch()`.
+- **`init()` is sync.** Returns `void` per Q1's contract. Async setup
+  belongs in `launch()`. The harness nevertheless `await`s the result
+  defensively — engines that mistakenly write `async init()` get
+  correct-enough behavior rather than a silent unawaited Promise.
+  Synchronous or asynchronous, throwing/rejecting is a fatal load
+  failure: the harness sends `error` for the `loadEngine` message and
+  the engine never enters the registry.
 
 - **State-machine API surface.** The QuartoAPI handed to `init()` is
   built once at `loadEngine` time, parameterized over a shared mutable
@@ -270,6 +273,43 @@ not a Q1-style global. The contract:
          and no default is available before engine launch. Pass an
          explicit format argument.
   ```
+
+#### Tests for the Engine API contract
+
+- [ ] Test: `init()` is called once when the harness handles
+    `loadEngine` for an engine that exports it. A test engine records
+    each call; verify a single invocation per loadEngine message.
+- [ ] Test: engine that does not export `init` loads cleanly (no
+    error), and any subsequent `claimsLanguage`/`claimsFile` calls
+    succeed.
+- [ ] Test: pure namespaces are callable from inside `init()`. A test
+    engine calls `quarto.text.lines("a\nb")` and `quarto.markdownRegex`
+    methods inside `init()`; verify no throw.
+- [ ] Test: gated method called before `launchEngine` throws a
+    method-named error. For each of `quarto.path.runtime`,
+    `quarto.path.resource`, `quarto.system.pandoc`, and
+    `quarto.format.isHtmlCompatible()` (no args), verify the thrown
+    `Error.message` names that method and mentions "before engine
+    launch".
+- [ ] Test: `quarto.format.isHtmlCompatible(format)` with an explicit
+    format works before launch (the gating only applies to the
+    default-from-context path).
+- [ ] Test: gated methods unblock after `launchEngine`. After sending
+    `launchEngine` for any engine, the same gated calls now return
+    real values rather than throwing.
+- [ ] Test: state is shared — when engine A is launched first, engine
+    B's stashed `quartoAPI` reference (handed to its `init()` before
+    A's launch) also sees gated methods unblocked.
+- [ ] Test: `init()` throwing is a load failure. The harness sends
+    an `error` response for the `loadEngine` message and does not
+    register the discovery surface.
+- [ ] Test: `async init()` is awaited defensively. A test engine
+    declares `async init()` and resolves after a tick; verify that
+    `loaded` is sent only after the resolution, and any error from
+    the rejection is reported.
+- [ ] Test: module top-level code that accesses `quarto.*` fails (no
+    global available). Verify the failure mode is a clean load error,
+    not silent corruption.
 
 ### Phase 3: Supporting modules
 
@@ -453,6 +493,33 @@ pipeline, esbuild config, and test setup. They can be worked on in parallel
 if two people are available, and the separation naturally reflects the
 `@quarto/engine-host-deno` / `@quarto/engine-host-wasm` split that the
 `PlatformHost` abstraction enables later.
+
+### Out of scope: engine-author documentation
+
+User-facing documentation for engine extension authors is **required
+follow-up but not part of these plans**. Specifically, a future
+documentation effort (target: `docs/engine-extensions.md` or equivalent)
+needs to cover:
+
+- The state-machine QuartoAPI contract: which methods are pure, which
+  are host-only, which are gated behind `launchEngine`, and the
+  `init(quartoAPI)` reference-stashing pattern.
+- Module top-level access prohibition (no `quarto.*` outside methods).
+- Stdout contract: never write to stdout directly; use `quarto.console.*`
+  or `console.error`/`console.warn`; the trap of `console.log`/`console.info`.
+- No cooperative cancellation: cancel/timeout is SIGKILL on the harness;
+  daemon-backed engines should be designed daemon-detached-by-default
+  (the Q1 pattern with transport files in the runtime directory) so
+  daemon state survives subprocess kills.
+- Engines that spawn long-lived subprocesses should follow the
+  daemon-detached pattern rather than expecting the harness lifecycle
+  to manage them.
+- Build model: extensions ship a pre-built `.js` bundle produced by
+  `quarto build-ts-extension`; q2 never auto-builds during render
+  (Plan 1c).
+
+These plans (1a/1b/1c) deliver the implementation; the user-facing
+documentation is intentionally deferred.
 
 ## Success Criteria
 
