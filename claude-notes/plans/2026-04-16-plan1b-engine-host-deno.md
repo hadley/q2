@@ -83,8 +83,9 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
       only); serialize the MappedString result with `source_map` for
       `markdownForFileResult`. Engine must be launched.
     - `partitionedMarkdown` → call `instance.partitionedMarkdown(file, format?)`
-      if implemented; else fall back to
-      `partition(markdownForFile(file).value)`. Engine must be launched.
+      if implemented; else respond with an `error` (no harness fallback
+      — see "PartitionedMarkdown receive contract" below). Engine must
+      be launched.
     - `execute` → see below for the dependencies-folding flow. Engine must
       be launched.
     - `intermediateFiles` → call `instance.intermediateFiles(input)` if
@@ -139,10 +140,21 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
     `ExecutionTarget` from `TsExecuteOptions` fields. Entirely Deno-side —
     q2 never sees target() results.
 
-- [ ] **`partitionedMarkdown` dispatch** — dispatched when q2 sends the
-    `PartitionedMarkdown` message. If the engine implements it, call it.
-    If not, fall back to `partition(markdownForFile(file).value)` — calls
-    `markdownForFile` first (handles percent/spin conversion), then partitions.
+- [ ] **`partitionedMarkdown` receive contract.** The harness only
+    receives `partitionedMarkdown` for engines that advertised
+    `has_partitioned_markdown: true` in their `LoadEngineResult` —
+    `TsEngine` (Plan 1a Phase 4) gates its protocol send on that flag
+    and falls through to the Rust trait default (`partition_via_ast`)
+    otherwise. So a `partitionedMarkdown` message arriving for an
+    engine that doesn't implement the method indicates either a
+    discovery-surface lie or a future caller that bypassed `TsEngine`
+    — both are bugs. Respond with a clean `error`:
+    `Engine '{name}' received partitionedMarkdown request but does
+    not implement partitionedMarkdown(). Either set
+    has_partitioned_markdown=false in your discovery surface, or
+    implement the method.` No silent fallback to
+    `partition(markdownForFile(...))` — Plan 1a's Rust-side
+    `partition_via_ast` is the canonical fallback path.
 
 - [ ] **SIGINT handler for cancellation.** Install a Deno signal listener
     (`Deno.addSignalListener("SIGINT", handler)`) that calls
@@ -325,8 +337,10 @@ if two people are available, and the separation naturally reflects the
 - [ ] `dependencies()` folded into `execute`: harness calls it when
   `engineDependencies` is present, materializes files, returns q2-shaped
   `htmlDependencies` on `executeResult`
-- [ ] `partitionedMarkdown` falls back to `partition(markdownForFile(...))`
-  when the engine doesn't override it
+- [ ] `partitionedMarkdown` returns a clean protocol `error` if the
+  message arrives for an engine that didn't advertise
+  `has_partitioned_markdown` (no silent fallback; canonical fallback
+  is Rust-side `partition_via_ast` per Plan 1a, gated by `TsEngine`)
 - [ ] MappedString rehydration from `source_map` works end-to-end — a
   `.map(index)` call returns `{ index, originalString }` pointing at the
   correct file and offset even through include boundaries

@@ -522,22 +522,28 @@ both layers (trait method + protocol message) using q2-native types.
   partitioning.
 
 - [ ] Implement on built-in engines:
-  - **JupyterEngine**: `valid_extensions() → [".ipynb"]`,
-    `claims_file` for `.ipynb` and percent scripts. No `claims_language`
-    overrides (returns `None` for all languages, matching Quarto 1 where
-    Python also relied on the Phase 4 fallback). **Deliberate q2 interface
-    change:** Jupyter no longer claims "julia" explicitly (Quarto 1 did this
-    as a backward-compatibility hack), removing the priority conflict with
-    the Julia extension. Jupyter still handles all unclaimed computational
-    languages via the Phase 4 fallback, so `{julia}` blocks without the
-    Julia extension still work via Jupyter's kernel. `markdown_for_file`
-    and `partitioned_markdown` use the trait defaults for now (ipynb-filter
-    integration is the future override).
-  - **KnitrEngine**: `claims_language("r") → Some(1)`,
-    `valid_extensions() → [".rmd", ".rmarkdown"]`, `claims_file` for
-    `.rmd`/`.rmarkdown`. Trait defaults for `markdown_for_file` /
-    `partitioned_markdown` for now (knitr's spin-script support is future
-    work).
+  - **JupyterEngine**: no `claims_language` overrides (returns `None`
+    for all languages, matching Quarto 1 where Python also relied on
+    the Phase 4 fallback). **Deliberate q2 interface change:** Jupyter
+    no longer claims "julia" explicitly (Quarto 1 did this as a
+    backward-compatibility hack — `claimsLanguage` in jupyter.ts:113–117
+    returns `true` for "julia"), removing the priority conflict with
+    the Julia extension. Jupyter still handles all unclaimed
+    computational languages via the Phase 4 fallback, so `{julia}`
+    blocks without the Julia extension still work via Jupyter's
+    kernel. **`claims_file`, `valid_extensions`, `markdown_for_file`,
+    and `partitioned_markdown` use the trait defaults for now** —
+    Jupyter does not claim `.ipynb` or percent scripts in the scope
+    of these plans. Built-in non-QMD support is documented as future
+    work in Plan 1c (its "Future Work: Built-in engine percent/spin
+    script support" section); doing it well requires a Rust port of
+    Q1's `markdownFromJupyterPercentScript` plus an `.ipynb` parser,
+    neither of which has a current q2 consumer. The trait machinery
+    is shipped here so that the future implementation is a drop-in.
+  - **KnitrEngine**: `claims_language("r") → Some(1)`. **No
+    `claims_file` / `valid_extensions` overrides** (same scope
+    decision: spin-script support is future work). Trait defaults for
+    `markdown_for_file` / `partitioned_markdown` for now.
   - **MarkdownEngine**: returns defaults (claims nothing).
 
 - [ ] **Promote knitr's hardcoded `["ojs", "mermaid", "dot"]` to a shared
@@ -573,7 +579,13 @@ both layers (trait method + protocol message) using q2-native types.
   q2-native fields. See `claude-notes/plans/2026-04-18-html-js-deps-design.md`
   for the broader JS-deps story.
 
-- [ ] Write tests for built-in engine claiming.
+- [ ] Write tests for built-in engine claiming: knitr's
+  `claims_language("r")` returns `Some(1)`; Jupyter's `claims_language`
+  returns `None` for all inputs (including the deliberately-removed
+  "julia" claim); markdown returns defaults for everything. No
+  `claims_file` tests for built-ins — they use the trait default
+  (returns `false`), which is checked once via the trait-default test
+  below.
 - [ ] Write tests for `partition_via_ast`: round-trip a QMD file with
   YAML+heading+body; verify yaml/heading/markdown/src_markdown_no_yaml fields
   are populated correctly. Verify pre-heading content is preserved in
@@ -589,7 +601,18 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
 - [ ] Create `crates/quarto-core/src/engine/ts_engine.rs`:
   ```rust
   pub struct TsEngine {
+      /// The registry key under which this TsEngine was inserted —
+      /// either the `name` declared in `_extension.yml` (declared
+      /// path) or the extension id (lazy-alias path). Used for log
+      /// messages and as the value returned by `name()` until/unless
+      /// the lazy-alias resolution updates it.
       name: String,
+      /// Whether `name` was declared up-front in `_extension.yml`.
+      /// When `true`, the first `LoadEngine` validates that
+      /// `LoadEngineResult.name == self.name` and errors on mismatch.
+      /// When `false`, the first `LoadEngine` records the runtime
+      /// name in the registry's alias map.
+      name_declared: bool,
       bundle_path: PathBuf,             // Path to the bundled .js file
       host: Arc<TsEngineHost>,          // Shared subprocess (from EngineRegistry)
       // Two-step init state machine.
@@ -670,6 +693,16 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
   extensions outside the declared hints, emit a warning naming the
   extensions and the engine — the static-hint pre-filter would silently
   miss those claims.
+
+  **Name validation at load time:** when `name_declared` is true,
+  assert `LoadEngineResult.name == self.name`. Mismatch is a hard
+  error pointing at the YAML: `Engine extension declares 'name: {self.name}'
+  in _extension.yml but the loaded module reports 'name: {actual}'.
+  Update _extension.yml or the engine module's name property.`
+  When `name_declared` is false, the registry's
+  `runtime_name → extension_id` alias map is updated with
+  `LoadEngineResult.name → self.name` so subsequent lookups by
+  runtime name resolve to this engine.
 
   **Cache determinism contract:** the `claims_language` cache assumes the
   engine's `claimsLanguage` is a pure function of `(language, first_class)`.
