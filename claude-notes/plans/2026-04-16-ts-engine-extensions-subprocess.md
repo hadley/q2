@@ -217,7 +217,7 @@ execute options. The engine-host harness uses these to construct the
 `ExecutionTarget` and `MappedString` the engine expects — the engine never
 calls `target()` or `partitionedMarkdown()`. See Plan 1a for details.
 
-**Logs (stderr):** Engine extensions write logs to stderr. The `quarto.console.*` methods write to stderr with level prefixes so q2 can parse and display them. Engine's own `Deno.stdout.writeSync` calls are redirected to stderr (the harness reassigns stdout).
+**Logs (stderr):** Engine extensions write logs to stderr. The `quarto.console.*` methods write to stderr with level prefixes so q2 can parse and display them. The harness captures the original `Deno.stdout` reference for protocol writes at startup; it does **not** override `console.*` or reassign `Deno.stdout`. Stdout protection is by contract: engines must not write to stdout (no `console.log`/`console.info`, no `Deno.stdout.writeSync`). Violations are detected on the Rust side as malformed protocol output and terminate the subprocess with an actionable error. See Plans 1a and 1b for the full contract.
 
 ### EngineHostContext (sent with each LaunchEngine)
 

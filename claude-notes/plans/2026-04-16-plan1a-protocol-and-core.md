@@ -307,10 +307,11 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
   - Consider more granular permissions later
 - [ ] Handle Deno not being installed: check PATH, clear error message
 - [ ] Handle process crashes: detect unexpected EOF on stdout, mark subprocess
-    dead, fail the in-flight render. Hard kill (skip the SIGINT step) if EOF is
-    accompanied by a Deno crash banner on stderr. For project renders, the
-    subprocess is lazily respawned for the next document (engine launch state is
-    lost — each previously-launched engine relaunches on its next use).
+    dead, fail the in-flight render. For project renders, the subprocess is
+    lazily respawned for the next document (engine launch state is lost — each
+    previously-launched engine relaunches on its next use; daemon-backed engines
+    typically reconnect to a still-alive daemon via transport file, so the cost
+    is ~hundreds of ms per affected engine, not a full daemon relaunch).
 - [ ] **Per-request timeouts.** Each protocol round-trip has its own timeout window:
     - Discovery (`LoadEngine`, `ClaimsLanguage`, `ClaimsFile`): **10s fixed**.
       `LoadEngine` should be ~50ms; claims_* near-instant; 10s is generous.
@@ -319,30 +320,28 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
     - `Execute`: **default 5min**, configurable via `execute.timeout` in
       `_quarto.yml` or document frontmatter (in seconds).
     Timeouts apply to individual round-trips, not to the subprocess lifetime.
-- [ ] **Timeout response: SIGINT, then SIGKILL.** When a per-request timeout
-    fires:
-    1. Send SIGINT to the subprocess (graceful cancel attempt). The harness
-       installs a signal handler that calls `AbortController.abort()` on the
-       in-flight Promise; engines that respect AbortController unwind and
-       respond with an `Error` message.
-    2. Wait up to **5s** for an `Error` response from the subprocess.
-    3. If no response within the grace window, escalate to SIGKILL.
-    Report the timeout via `ExecutionError::ExecutionFailed` with an indication
-    of which engine and operation timed out. Document the known limitation: a
-    SIGKILL ends the shared subprocess and any other engines launched in it
-    lose their state — they relaunch on next use. (See "Known: shared
-    subprocess blast radius" in the design notes.)
+- [ ] **Timeout response: SIGKILL.** When a per-request timeout fires, kill
+    the subprocess immediately (`child.kill()` — SIGKILL on Unix,
+    `TerminateProcess` on Windows). Report the timeout via
+    `ExecutionError::ExecutionFailed` with an indication of which engine and
+    operation timed out.
+
+    No SIGINT-then-grace step. We deliberately do not implement cooperative
+    cancellation: TS engine extensions almost always block on socket I/O to a
+    daemon (Julia server, Jupyter kernel, R subprocess), and aborting a JS-side
+    `AbortSignal` would unwind the `fetch`/socket call but not stop the
+    daemon's computation, leaving its state ambiguous and the next request
+    likely to hang too. SIGKILL on the harness is the honest path. See "Known:
+    shared subprocess blast radius" in the design notes for the trade-off.
 - [ ] **Cancellation wiring.** `StageContext.cancellation` is observed inside
     `TsEngineHost::send`/`recv`. A user-driven cancel (Ctrl+C) goes through the
-    same SIGINT-then-grace-then-SIGKILL flow as a timeout.
+    same SIGKILL flow as a timeout — `child.kill()`, then the next operation
+    on the transport sees EOF and surfaces the cancellation up the stack.
 - [ ] **Malformed protocol output.** If a line from stdout fails to parse as
-    JSON, the subprocess is considered compromised: kill immediately, report
-    "Engine wrote non-protocol output to stdout. Engine extensions must use
-    stderr for diagnostics."
-- [ ] **Windows note.** SIGINT is the Unix path. On Windows, equivalent
-    cooperative cancel uses `GenerateConsoleCtrlEvent`. If platform parity
-    proves complex, v1 may use unconditional kill on Windows (no graceful
-    step); revisit if needed.
+    JSON, the subprocess is considered compromised: kill immediately, report:
+    "Engine wrote non-protocol output to stdout. The most likely cause is
+    `console.log` or `console.info` — these write to stdout in Deno. Use
+    `console.error`, `console.warn`, or `quarto.console.*` for diagnostics."
 - [ ] **Stderr forwarding.** `TsEngineHost::ensure_started` spawns a dedicated
     reader thread per subprocess (using `std::thread::spawn` — q2 is sync at
     this layer). The thread reads line-buffered, parses level prefixes
@@ -350,9 +349,10 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
     matching level. Lines without a prefix are logged at INFO. Thread
     terminates on EOF.
 - [ ] Write test: spawn a simple Deno script, send/receive multiple messages on the same process
-- [ ] Write test: SIGINT-then-grace cancellation path (with a Deno script that
-    simulates a slow Promise; verify timely Error response)
+- [ ] Write test: timeout path — slow engine response → SIGKILL → clear
+    timeout error naming the engine and operation
 - [ ] Write test: malformed stdout output → subprocess killed, clear diagnostic
+    naming `console.log`/`console.info` as likely cause
 
 ### Phase 3: ExecutionEngine trait — discovery + file conversion + partitioning
 
@@ -778,18 +778,30 @@ and their engine name.
 
 ### Known: shared subprocess blast radius
 
-When a timeout, crash, or malformed-output condition forces a subprocess
-kill (after the SIGINT-then-grace path completes without a clean response),
-**all engines launched in that subprocess lose their state**. They will be
+When a timeout, crash, malformed-output condition, or user cancel forces a
+subprocess kill, **all engines launched in that subprocess lose their
+harness-side state** (the `ExecutionEngineInstance` object). They will be
 re-launched on next use (within the same render via lazy launch, or in the
 next document of a project render after subprocess respawn).
 
-This is the trade-off for the shared-subprocess optimization. The escape
-route, if multi-engine renders become common and cross-engine blast radius
-becomes a real problem, is to add a `MultiSubprocessHost` implementation of
-`EngineTransport` (one subprocess per engine). The protocol is already
-transport-agnostic; switching wouldn't require changes to `TsEngine` or
-the message types. We're not building this now.
+In practice this is cheaper than it sounds for daemon-backed engines.
+Quarto's daemon-using engines (Jupyter, Julia) deliberately spawn their
+daemons as detached processes that outlive any single render — they're
+discovered on the next launch via transport files (`jupyter_transport.txt`,
+`julia_transport.txt`) in the runtime directory. So a SIGKILL on the
+harness costs us roughly: subprocess respawn (~100-200ms) + module
+re-import + `LaunchEngine` round-trip (which for daemon-backed engines is
+mostly a transport-file read and socket reconnect). Not a full daemon
+relaunch. For trivial engines without a daemon, the cost is even lower.
+
+Cancellation/timeout therefore exercises this path more often (since we
+SIGKILL on every cancel, having dropped cooperative cancel — see Phase 2
+"Timeout response: SIGKILL"), but the cost is tolerable. The escape
+route, if multi-engine renders become common and the blast radius
+becomes a real problem, is to add a `MultiSubprocessHost` implementation
+of `EngineTransport` (one subprocess per engine). The protocol is
+already transport-agnostic; switching wouldn't require changes to
+`TsEngine` or the message types. We're not building this now.
 
 ### Transport abstraction
 
@@ -838,32 +850,43 @@ message.** No silent recovery, no engine removal from the registry on failure.
    an `ExecutionError` with the exit code and any stderr output captured so far.
    Mark subprocess dead. For project renders, lazily respawn for the next
    document (engine launch state is lost).
-7. **Timeout** — Execution exceeds configured limit. Send SIGINT (or platform
-   equivalent) for graceful cancel; wait up to 5s for an `Error` response from
-   the subprocess; if none, escalate to SIGKILL. Report a timeout error
-   identifying the engine and operation that timed out. A SIGKILL ends the
-   shared subprocess and other engines lose their launch state — see "Known:
-   shared subprocess blast radius."
+7. **Timeout** — Execution exceeds configured limit. SIGKILL the subprocess
+   immediately (`child.kill()`). No graceful step — see Phase 2's "Timeout
+   response: SIGKILL" for the rationale. Report a timeout error identifying
+   the engine and operation that timed out. The shared subprocess ends and
+   other engines lose their launch state — see "Known: shared subprocess
+   blast radius."
 8. **Cancellation (Ctrl+C)** — observed via `StageContext.cancellation` inside
-   `send`/`recv`. Same SIGINT-then-grace-then-SIGKILL path as a timeout.
+   `send`/`recv`. Same SIGKILL path as a timeout.
 9. **Malformed protocol** — Subprocess sends invalid JSON or unexpected message
    type. The subprocess is considered compromised: kill immediately, report
-   clearly with the raw message content for debugging.
+   clearly with the raw message content for debugging. The most likely cause
+   is `console.log`/`console.info` in the engine — the error message names
+   these explicitly.
 
 ### Stdout/stderr contract (Rust side)
 
 **Stdout is exclusively for JSON protocol messages**, one per line. On
 the Rust side, if a line from stdout fails to parse as JSON, report a
-clear error: "Engine wrote non-protocol output to stdout. Engine
-extensions must use stderr for diagnostics." See Plan 1b for the
-corresponding harness-side contract (`console.*` overrides, stdout
-redirection, etc.).
+clear error naming the most likely cause: "Engine wrote non-protocol
+output to stdout. The most likely cause is `console.log` or
+`console.info` — these write to stdout in Deno. Use `console.error`,
+`console.warn`, or `quarto.console.*` for diagnostics."
+
+The harness does **not** override `console.*` or reassign `Deno.stdout`
+— protection of the channel is by contract, not by mechanism. See
+Plan 1b's "Stdout/stderr contract" design note for the engine-author-
+facing rules.
 
 ### Bundle embedding
 
 The harness bundle (produced by Plan 1b) is embedded in the q2 binary via
-`include_str!("../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
+`include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
 in `ts_process.rs`, gated behind `#[cfg(not(target_arch = "wasm32"))]`.
+The path uses four `..`s because `include_str!` resolves relative to the
+source file at `crates/quarto-core/src/engine/ts_process.rs`; four levels
+up reaches the repo root, where `ts-packages/` lives.
+
 At runtime, the embedded string is written to a temp file and executed
 with `deno run --allow-all <tempfile>`. The bundle is expected to be
 200–500 KB depending on `@quarto/api/jupyter` complexity (see Plan 1b's
@@ -891,8 +914,8 @@ cargo feature gate).
   from it
 - [ ] `ExecutionError::NotSupported(&'static str)` variant added
 - [ ] Deno-not-installed case produces a clear error message
-- [ ] Timeouts use SIGINT-then-grace-then-SIGKILL; cancellation token wires
-  through to the same path
+- [ ] Timeouts and cancellation use SIGKILL directly (no cooperative
+  cancel); cancellation token wires through to the same path
 - [ ] Tests requiring Deno are skipped if Deno is absent. Use the same pattern
   as pandoc tests: a runtime `has_deno()` helper that checks PATH, and tests
   that need Deno call it and return early (effectively skipping) if absent.
@@ -1059,7 +1082,10 @@ struct TsExecuteOptions {
     temp_dir: String,
     cwd: String,
     project_dir: Option<String>,
-    lib_dir: Option<String>,
+    lib_dir: String,                  // q2 always provides this (project's
+                                      //   `*_files/` convention); harness
+                                      //   passes it to engine.dependencies()
+                                      //   for widget materialization.
     quiet: bool,
     handled_languages: Vec<String>,  // from HANDLED_LANGUAGES constant
     params: Option<HashMap<String, TsMetadataValue>>,

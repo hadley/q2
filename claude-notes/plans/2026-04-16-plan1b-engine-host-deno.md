@@ -21,8 +21,9 @@ Plan 1a's Rust-side subprocess manager.
 **Build model:** Following the existing `quarto-system-runtime` pattern (see `crates/quarto-system-runtime/js/`):
 1. Source lives in `ts-packages/quarto-engine-host-deno/src/`
 2. **esbuild** bundles it into a single `dist/engine-host-deno.js` (checked into git)
-3. Rust embeds it via `include_str!("../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
-   in `ts_process.rs` (behind `#[cfg(not(target_arch = "wasm32"))]` with the rest of the module)
+3. Rust embeds it via `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
+   in `ts_process.rs` (behind `#[cfg(not(target_arch = "wasm32"))]` with the rest of the module).
+   Path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s to reach the repo root.
 4. At runtime, writes the embedded JS to a temp file and runs `deno run --allow-all <tempfile>`
 5. Only developers editing the TS harness need to rebuild (via `npm run build` in the package)
 
@@ -59,24 +60,46 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
 
 - [ ] Create `src/host.ts`:
   ```typescript
-  // Redirect stdout so engine code can't accidentally corrupt the protocol
+  // Capture the real stdout reference for protocol writes, before any
+  // engine code runs. Engines must not write to stdout — see the
+  // "Stdout/stderr contract" design note. The harness does NOT override
+  // console.* — engine authors are responsible for using stderr-writing
+  // methods (console.error/warn or quarto.console.*) for diagnostics.
   const protocolOut = Deno.stdout;
   // Read JSON messages from stdin, dispatch, write responses to protocolOut
   ```
   - Read lines from stdin, parse as JSON, dispatch by `type` field
-  - Write JSON response + newline to protocol stdout
+  - Write JSON response + newline to `protocolOut`
   - Handle errors gracefully (catch, send error message, don't crash)
+  - **Serial dispatch invariant.** Process one message at a time — never
+    start handling message N+1 while N is still pending. The Rust transport
+    is request/response over a single channel (Plan 1a Phase 2), so this
+    matches the protocol's expected shape and keeps state-machine reasoning
+    simple.
 
 - [ ] **Must dispatch all message types** from the protocol (matching Plan 1a's
   `ToEngine` enum exactly):
-    - `loadEngine` → `await import(toFileUrl(enginePath))`, validate exports,
-      call `engine.init(quartoAPI)` if implemented, store the
-      `ExecutionEngineDiscovery` object keyed by engine name. Return
+    - `loadEngine` → `await import(toFileUrl(enginePath))`, validate
+      exports, call `engine.init?.(quartoAPI)` (optional — engines that
+      use `quarto.*` implement it to stash the reference, per Q1
+      contract). The QuartoAPI handed to `init()` is bound to a shared
+      `HostState` whose `context` is unset until the first
+      `launchEngine`; pure and host-only methods work immediately, gated
+      methods throw a clear "not available before engine launch" error
+      until then. See the "Engine API contract" section below. Store
+      the `ExecutionEngineDiscovery` object keyed by engine name. Return
       `loaded` with `LoadEngineResult` (name, validExtensions,
-      hasPartitionedMarkdown).
-    - `launchEngine` → call `engine.launch(context)`, store the resulting
-      `ExecutionEngineInstance`. Return `launched` with `LaunchEngineResult`
-      (canFreeze, generatesFigures).
+      hasPartitionedMarkdown). If `init()` throws, treat as a load
+      failure and return `error`.
+    - `launchEngine` → set `state.context = msg.context` (the same
+      shared `HostState` the QuartoAPI closes over; this unblocks the
+      gated methods for *all* loaded engines). Then call
+      `engine.launch(context)`, store the resulting
+      `ExecutionEngineInstance`. Return `launched` with
+      `LaunchEngineResult` (canFreeze, generatesFigures). In dev
+      builds, assert that `state.context` (if previously set by another
+      engine's launch) hasn't changed — protocol allows per-engine
+      context but in practice all engines share one.
     - `claimsLanguage` / `claimsFile` → call discovery methods on the loaded
       engine. Engine must be loaded; not required to be launched.
     - `markdownForFile` → call `instance.markdownForFile(file)` (non-QMD files
@@ -117,8 +140,9 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
        Q1's shape.
     4. **If the result has `engineDependencies` and the engine implements
        `dependencies()`, call it now**, on the TS side, before responding.
-       Pass the format and `lib_dir` (which q2 always provides). The
-       engine writes any required widget files to `lib_dir` and returns
+       Pass the format and `lib_dir` (a `String` on the protocol — q2
+       always provides one, see Plan 1a's `TsExecuteOptions`). The engine
+       writes any required widget files to `lib_dir` and returns
        resolved `PandocIncludes`-style data.
     5. Translate the resolved deps into a q2-shaped
        `htmlDependencies: Array<{name, stylesheets, scripts}>` array. Each
@@ -140,6 +164,16 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
     `ExecutionTarget` from `TsExecuteOptions` fields. Entirely Deno-side —
     q2 never sees target() results.
 
+    **No caching.** The harness calls `target()` fresh per `Execute`
+    message when the engine implements it. Results are not memoized
+    across messages — `target()` is cheap relative to `execute()`,
+    Q1 doesn't cache it across renders either, and caching introduces
+    invalidation correctness obligations the protocol cannot enforce
+    on opaque engine state (`data` cookies, transient notebooks). If a
+    future engine genuinely needs target() memoization, it can implement
+    the cache itself in module scope where it has full visibility into
+    what the cookie depends on.
+
 - [ ] **`partitionedMarkdown` receive contract.** The harness only
     receives `partitionedMarkdown` for engines that advertised
     `has_partitioned_markdown: true` in their `LoadEngineResult` —
@@ -156,16 +190,86 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
     `partition(markdownForFile(...))` — Plan 1a's Rust-side
     `partition_via_ast` is the canonical fallback path.
 
-- [ ] **SIGINT handler for cancellation.** Install a Deno signal listener
-    (`Deno.addSignalListener("SIGINT", handler)`) that calls
-    `AbortController.abort()` on the in-flight engine Promise. The current
-    request unwinds (cooperatively, if the engine respects AbortController)
-    and the harness sends an `error` response with message "Operation
-    cancelled". Hard-deadlocked engines in synchronous JS code can't be
-    preempted; the Rust side will SIGKILL after the grace window. On
-    Windows, signal-based cancellation may not work; the Rust side will
-    skip directly to kill on Windows in v1 (see Plan 1a Phase 2 Windows
-    note).
+- [ ] **No cooperative cancellation.** The harness installs no SIGINT
+    handler and does not pass an `AbortSignal` to the engine. When q2
+    needs to cancel a render or a request times out, the Rust side
+    SIGKILLs the subprocess (Plan 1a Phase 2). Rationale: TS engine
+    extensions almost always block on socket I/O to a daemon (Julia
+    server, Jupyter kernel, R subprocess). Aborting a JS-side
+    `AbortSignal` would unwind the `fetch`/socket call but would not
+    stop the daemon's computation, leaving its state ambiguous and the
+    next request likely to hang too. SIGKILL on the harness is the
+    honest path. Daemon-backed engines (Julia, Jupyter) are designed
+    to outlive the harness via transport files, so the cost of a kill
+    is roughly subprocess respawn + a transport-file reconnect (~hundreds
+    of ms), not a full daemon relaunch.
+
+### Engine API contract
+
+The harness exposes the QuartoAPI to engines via a state-machine pattern,
+not a Q1-style global. The contract:
+
+- **Access channel: `init(quartoAPI)` is the only way an engine receives
+  the API.** Engines that use `quarto.*` implement the optional
+  `init?: (quarto: QuartoAPI) => void` on their discovery surface
+  (matching Q1's `ExecutionEngineDiscovery.init`) and stash the
+  reference for use in their own methods. Engines that don't need the
+  API (echo engines, trivial markdown-only engines) skip `init()`.
+
+- **No global `getQuartoAPI()` registry.** Q1's
+  `QuartoAPIRegistry`/`register.ts` is deliberately not ported. The
+  reference passed to `init()` is the engine's only handle.
+
+- **Module top-level access is forbidden.** Top-level engine module
+  code runs during `import()`, before `init()` is called. Engines
+  must not access `quarto.*` at module scope — only from inside
+  methods (`init`, `claimsLanguage`, `claimsFile`, `launch`,
+  `execute`, etc.).
+
+- **`init()` is sync.** Returns `void`. Throwing is a fatal load
+  failure (the harness sends `error` for the `loadEngine` message
+  and the engine never enters the registry). Async setup belongs in
+  `launch()`.
+
+- **State-machine API surface.** The QuartoAPI handed to `init()` is
+  built once at `loadEngine` time, parameterized over a shared mutable
+  `HostState` whose `context` field is unset until the first
+  `launchEngine`. Object identity is stable — engines stash the
+  reference and it remains valid for their lifetime; what changes is
+  that gated methods unblock when context arrives.
+
+  | Available immediately after `init()` | Gated until `launchEngine` |
+  |---|---|
+  | `quarto.text.*` (pure) | `quarto.path.runtime` |
+  | `quarto.markdownRegex.*` (pure) | `quarto.path.resource` |
+  | `quarto.console.*` (pure) | `quarto.system.pandoc` |
+  | `quarto.crypto.*` (pure) | `quarto.format.*` *when called without an explicit format argument* |
+  | `quarto.mappedString.*` (host-only — uses `denoHost.fs`) | |
+  | `quarto.path.{dirAndStem,isQmdFile,toForwardSlashes,absolute,inputFilesDir}` (pure or host-only) | |
+  | `quarto.system.{execProcess,tempContext,onCleanup,isInteractiveSession,runningInCI}` (host-only) | |
+  | `quarto.jupyter.*` conversion logic (mostly pure; figure writes go through host) | |
+
+- **Single shared state across all engines.** All engines loaded into
+  the subprocess share one `HostState` object. The first
+  `launchEngine` sets `state.context`; subsequent launches assert it
+  hasn't changed (in dev) and otherwise leave it. This encodes the
+  practical invariant that all engines in a project render share the
+  same context. Per-engine state is an open extension point if a
+  future engine genuinely needs different context.
+
+- **Error message contract.** Gated methods throw a clear,
+  method-named error before launch. No prescriptive remedies in the
+  message — name the method, state the constraint, let the stack
+  trace and the engine author do the rest. The exception is
+  `quarto.format.*` where the API itself offers an alternative (pass
+  an explicit format argument), so its error message names that
+  remedy:
+  ```
+  Error: quarto.path.runtime is unavailable before engine launch.
+  Error: quarto.format.isHtmlCompatible: no format argument provided
+         and no default is available before engine launch. Pass an
+         explicit format argument.
+  ```
 
 ### Phase 3: Supporting modules
 
@@ -190,14 +294,23 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
   };
   ```
 
-- [ ] Create `src/quarto-api.ts` — stub implementation:
-  - Build a `QuartoAPI` object from `EngineHostContext` as a plain nested
-    record (no registry pattern — Quarto 1's `QuartoAPIRegistry` and
-    `register.ts` side-effect module are deliberately not ported).
-  - For now, return stubs for every namespace that throw "not yet implemented".
-    The real implementations live in `@quarto/api` and are wired in by
-    Plans 2 and 3 (which replace these stubs with real factories threaded
-    through `denoHost`).
+- [ ] Create `src/quarto-api.ts` — state-machine QuartoAPI builder:
+  - Define `HostState = { context?: EngineHostContext }`.
+  - Export `buildQuartoAPI(state: HostState, host: PlatformHost): QuartoAPI`
+    that returns a plain nested record (no registry pattern — Q1's
+    `QuartoAPIRegistry`/`register.ts` is deliberately not ported).
+  - The builder constructs every namespace closure to *read* `state.context`
+    at call time. Pure and host-only namespaces work whenever called.
+    Gated methods (see "Engine API contract" above) check `state.context`
+    and throw a clear method-named error if unset.
+  - The harness creates one `HostState` and one QuartoAPI at startup,
+    hands the QuartoAPI to each engine via `engine.init?.(quartoAPI)`
+    on its `loadEngine`, and sets `state.context` on the first
+    `launchEngine`.
+  - For Plan 1b's initial scope, every namespace is allowed to be a
+    stub that throws "not yet implemented" (real implementations land
+    via Plans 2 and 3). The state-machine wiring is what this plan
+    delivers; the namespace bodies are wired in by later plans.
   - Both `quarto.text` and `quarto.mappedString` namespaces exist on the
     surface (Q1 compat); their implementations will later both pull from
     `@quarto/api/text`.
@@ -218,7 +331,11 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
   **Deno-side reconstruction:**
     1. For each unique file in `source_map`, lazily read the file via
        `denoHost.fs.readTextFileSync` and create a base `MappedString` with
-       `.fileName` set (cached per file for identity + single read).
+       `.fileName` set. The base-per-file cache is **scoped to a single
+       rehydration call** — built when rehydration starts, used to share
+       `MappedString` identity among pieces of that one source map, then
+       discarded. No cross-message caching: files may have changed between
+       Execute messages and a longer-lived cache would mask that.
     2. The main MappedString's `.map(index)` binary-searches the sorted
        entries to find which piece contains the index, computes the offset
        in the original file (`piece.fileOffset + (index - piece.start)`),
@@ -272,19 +389,28 @@ Unprefixed stderr lines (from the engine itself or from Deno) are logged at INFO
 ### Stdout/stderr contract
 
 **Stdout is exclusively for JSON protocol messages**, one per line. The
-engine-host-deno harness writes responses there. If anything else writes to
-stdout, the protocol is corrupted.
+harness writes responses to a captured reference of the original
+`Deno.stdout` (saved at startup before any engine code runs). The harness
+does **not** override `console.*` and does **not** reassign `Deno.stdout`
+— protection of the channel is by contract, not by mechanism.
 
-- The harness overrides `console.log`/`console.info`/`console.warn`/`console.error`
-  to all write to **stderr** instead. This handles the common case of engines using
-  `console.log` for debugging.
-- Engines should use `quarto.console.*` (which writes to stderr with level prefixes)
-  for diagnostics.
-- We **cannot** prevent a determined engine from calling `Deno.stdout.writeSync()`
-  directly — this is documented as a contract violation that will break the protocol.
-- On the Rust side (Plan 1a), if a line from stdout fails to parse as JSON,
-  report a clear error: "Engine wrote non-protocol output to stdout. Engine
-  extensions must use stderr for diagnostics."
+The contract for engine authors:
+
+- **Use `quarto.console.*` for diagnostics** (preferred — provides
+  `[INFO]`/`[WARN]`/`[ERROR]` prefixes that q2 routes to its log levels).
+- **`console.error` and `console.warn` are also safe** — they write to
+  stderr in Deno. They reach q2's log system at INFO level (no
+  level-prefix routing).
+- **Do not use `console.log` or `console.info`** — these write to stdout
+  in Deno and will corrupt the protocol.
+- **Do not call `Deno.stdout.writeSync(...)` directly.**
+
+This matches the convention for pandoc-adjacent tooling: stdout is the
+machine-readable channel, stderr is for diagnostics.
+
+Violations are detected on the Rust side (Plan 1a Phase 2): a non-JSON
+line on stdout terminates the subprocess and reports an actionable
+error naming `console.log`/`console.info` as the most likely cause.
 
 ### Where is engine-host-deno.js at runtime?
 
@@ -293,23 +419,29 @@ The engine-host-deno harness is bundled into a single `.js` file using **esbuild
 **Build pipeline:**
 1. `ts-packages/quarto-engine-host-deno/esbuild.config.mjs` bundles `src/host.ts` → `dist/engine-host-deno.js`
 2. The bundle is checked into git (like `quarto-system-runtime/js/dist/ejs-bundle.js`)
-3. `include_str!("../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary
+3. `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary (path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s reach the repo root)
 4. At runtime, write the embedded string to a temp file, run `deno run --allow-all <tempfile>`
 
-The engine-host-deno bundle includes `@quarto/api` (all subpaths — text,
+**Forward-looking bundle composition.** Once Plans 2 and 3 land, the
+engine-host-deno bundle includes `@quarto/api` (all subpaths — text,
 markdown, jupyter, format, path, system, console, crypto) and the harness
 glue (host, deno-host, quarto-api, mapped-source, engine-loader) — a
 single self-contained `.js` file. Only developers editing the TS harness
 or `@quarto/api` code need to rebuild it.
 
-**Bundle size note:** The bundle may be large (200-500 KB estimated, depending on
-`@quarto/api/jupyter` complexity). Currently q2 only embeds ~50 KB of JS via
-`include_str!`. The engine-host-deno bundle is gated behind
-`#[cfg(not(target_arch = "wasm32"))]` so WASM builds don't carry it. Flagged
-as a possible future concern — if the bundle grows problematically, options
-include a cargo feature flag to gate the embed, or loading from a known
-filesystem path instead of embedding. For now, embedding is the simplest
-approach and matches the existing `quarto-system-runtime` pattern.
+At Plan 1b's landing (before Plans 2 and 3), `@quarto/api` is a skeleton
+of stub namespaces, so the initial bundle is much smaller; the size note
+below describes the steady-state size after Plans 2 and 3 have populated
+the namespaces.
+
+**Bundle size note (post-Plans-2/3):** The bundle may be large (200-500 KB
+estimated, depending on `@quarto/api/jupyter` complexity). Currently q2 only
+embeds ~50 KB of JS via `include_str!`. The engine-host-deno bundle is gated
+behind `#[cfg(not(target_arch = "wasm32"))]` so WASM builds don't carry it.
+Flagged as a possible future concern — if the bundle grows problematically,
+options include a cargo feature flag to gate the embed, or loading from a
+known filesystem path instead of embedding. For now, embedding is the
+simplest approach and matches the existing `quarto-system-runtime` pattern.
 
 ### Why a separate plan from 1a?
 
@@ -343,18 +475,30 @@ if two people are available, and the separation naturally reflects the
   is Rust-side `partition_via_ast` per Plan 1a, gated by `TsEngine`)
 - [ ] MappedString rehydration from `source_map` works end-to-end — a
   `.map(index)` call returns `{ index, originalString }` pointing at the
-  correct file and offset even through include boundaries
+  correct file and offset even through include boundaries; the
+  base-per-file cache is per-rehydration-call (not cross-message)
 - [ ] MappedString serialization for `markdownForFile` responses is
   implemented and round-trips through the Rust side
-- [ ] SIGINT handler is installed; cancellation arrives via signal,
-  AbortController unwinds the in-flight Promise, harness responds with a
-  cancellation error before the Rust grace window expires
+- [ ] No SIGINT handler is installed; cancellation/timeout flow is
+  SIGKILL-only on the Rust side (Plan 1a)
+- [ ] `target()` is called fresh per `Execute` message; results are not
+  memoized
+- [ ] State-machine QuartoAPI: `init?(quarto)` is called at `loadEngine`;
+  pure and host-only methods work immediately; gated methods
+  (`path.runtime`, `path.resource`, `system.pandoc`, `format.*` without
+  explicit format) throw a clear method-named error before
+  `launchEngine`; `state.context` set on first `launchEngine` unblocks
+  the gated set for all loaded engines
+- [ ] Stdout protection is contract-only (no `console.*` override, no
+  `Deno.stdout` reassignment); harness captures `Deno.stdout` reference
+  for protocol writes; documented contract forbids stdout writes
+  including `console.log`/`console.info`
 - [ ] Lifecycle methods that are NOT on the protocol (`filterFormat`,
   `executeTargetSkipped`, `postprocess`, `canKeepSource`, `postRender`)
   are simply not dispatched — the harness has no top-level handler for them
-- [ ] `denoHost: PlatformHost` in place; `quarto-api.ts` stub returns a
-  QuartoAPI object where every namespace throws "not yet implemented"
-  (replaced by Plans 2 and 3)
+- [ ] `denoHost: PlatformHost` in place; `quarto-api.ts` builds the
+  state-machine QuartoAPI, with namespaces wired (real implementations
+  in Plans 2 and 3, stubs that throw "not yet implemented" otherwise)
 - [ ] Bundle builds cleanly with `npm run build`, produces
   `dist/engine-host-deno.js`, and the bundle is checked into git
 - [ ] CI check verifies the checked-in bundle is up to date
