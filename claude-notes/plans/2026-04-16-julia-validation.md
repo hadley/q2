@@ -151,6 +151,53 @@ The simplest possible Julia document.
 - [ ] Run `cargo xtask verify` for full validation
 - [ ] File issues (via `br create`) for any gaps discovered
 
+### Phase 4H: Website-project integration
+
+Validates that the TS engine subsystem cooperates with the two-pass
+project orchestrator (`ProjectPipeline`) that landed on `main` after
+these plans were drafted. The Julia engine itself has no project-
+specific logic, so this phase is a smoke test of the integration.
+
+- [ ] Create a minimal website fixture with a Julia page and a
+  markdown page:
+  ```
+  tests/fixtures/extensions/julia-website/
+    _quarto.yml             # project.type: website
+    _extensions/julia-engine -> ../julia-engine    # symlink
+    index.qmd               # markdown only
+    plot.qmd                # ```{julia} plot(...) ``` with figures
+  ```
+- [ ] Run `cargo run -- render <project-dir>` and verify:
+  - [ ] `_site/index.html` and `_site/plot.html` both produced
+  - [ ] `_site/site_libs/` contains shared assets (theme CSS, etc.)
+  - [ ] Julia-emitted figures land at the expected per-page location
+        (`plot_files/figure-html/...`), **not** in `site_libs/`
+  - [ ] If Julia emits any `htmlDependency` (Plotly etc.), it lands
+        in `site_libs/libs/{name}/...` (deduped, project-scoped)
+  - [ ] Sidebar/navbar transforms run normally; Julia engine doesn't
+        interfere with them
+- [ ] Verify the `Arc<TsEngineHost>` is shared across both files'
+  renders: instrument the harness to log subprocess PID; render the
+  fixture; confirm one PID, not two.
+
+### Phase 4I: Pass-1 cost audit
+
+Pass 1 advances every project file to the `DocumentProfile`
+checkpoint without running engines. For Julia documents this means
+parse + metadata-merge only. Verify the Julia subprocess is **not**
+started during Pass 1 in the common case (Julia engine claims by
+language only; no `claims_file` for `.jl` percent scripts in v1).
+
+- [ ] In a website fixture with multiple Julia pages, instrument
+  the harness or the Rust `TsEngineHost` to log "subprocess
+  spawned" events with timestamps.
+- [ ] Render with `cargo run -- render <fixture>`.
+- [ ] Verify: subprocess spawn happens at most once, *after* Pass 1
+  completes and before the first Pass-2 Julia engine execute.
+- [ ] If `claims_file` is wired for `.jl` percent scripts later, the
+  subprocess will spawn during Pass 1 — note that as expected
+  behavior, not a regression.
+
 ### Phase 4G: Adaptation documentation
 
 - [ ] Write a summary of all changes needed to `julia-engine.ts`
@@ -199,5 +246,13 @@ Julia engine tests should be:
 - [ ] Multiple cells with shared state work
 - [ ] Error handling produces useful messages
 - [ ] All modifications to julia-engine.ts documented
+- [ ] Website-project integration: a multi-page project with both
+  markdown and Julia pages renders to `_site/`, with Julia figures in
+  per-page directories and any Julia HTML dependencies deduped under
+  `site_libs/`
+- [ ] Pass-1 cost audit: Deno subprocess is not spawned during Pass 1
+  unless an engine claims a non-QMD file via `claims_file`
+- [ ] `Arc<TsEngineHost>` is shared across all files in a project
+  render (one Deno PID across N pages)
 - [ ] No regressions in existing tests
 - [ ] `cargo xtask verify` passes

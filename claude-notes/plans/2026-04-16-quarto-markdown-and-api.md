@@ -153,6 +153,15 @@ writes from `jupyter/assets.ts` go through the host).
     - Uses `extractYaml` for the YAML part
     - Reference: Quarto 1's `partitionMarkdown` in `src/core/pandoc/pandoc-partition.ts`
     - ~200 lines + tests
+    - **Note on q2 trait surface:** this is a TypeScript-side utility that
+      engine authors writing Q1-compat partitioning code can call as
+      `quarto.markdownRegex.partition`. q2's `ExecutionEngine` trait does
+      **not** include a `partitioned_markdown` method, and the protocol
+      does not include a `PartitionedMarkdown` message. q2 covers the Q1
+      uses of `partitionedMarkdown` (project indexing, format-resolution
+      YAML harvest) through `DocumentProfile` and the
+      `markdown_for_file` conversion path; see
+      `claude-notes/plans/2026-04-23-ipynb-filters-and-engine-partitioning.md`.
 
   - [ ] `src/markdown/languages.ts` — `getLanguages(markdown: string) → Set<string>`:
     - Extract language specifiers from fenced code blocks via regex

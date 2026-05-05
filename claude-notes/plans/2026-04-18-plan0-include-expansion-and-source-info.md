@@ -60,7 +60,7 @@ remapping is deferred as an open question.
 ## Pipeline change
 
 ```
-Current:
+Current (pre-Plan 0):
   Parse → MetadataMerge → PreEngineSugaring → EngineExec → CompileThemeCss →
     UserFilters(pre) → AstTransforms(ALL shortcodes) → UserFilters(post) →
     RenderHtmlBody → ApplyTemplate
@@ -71,10 +71,30 @@ After Plan 0:
     UserFilters(post) → RenderHtmlBody → ApplyTemplate
 ```
 
+**Note:** subsequent work on `main` (the website-project epic) inserts a
+`DocumentProfile` checkpoint after `IncludeExpansion` and a Phase-8
+`LinkResolutionStage` between the profile checkpoint and an
+`UnwrapProfileStage` that hands the AST back to downstream stages. The
+end-state pipeline is:
+
+```
+Parse → MetadataMerge → IncludeExpansion → DocumentProfileStage →
+  LinkResolutionStage → UnwrapProfileStage → PreEngineSugaring →
+  EngineExec → CompileThemeCss → UserFilters(pre) → AstTransforms →
+  UserFilters(post) → ResourceReportStage → CodeHighlight →
+  RenderHtmlBody → ApplyTemplate
+```
+
+`IncludeExpansion`'s position relative to `PreEngineSugaring` is
+unchanged; the profile checkpoint sits between them, observing the
+post-include AST. See `claude-notes/designs/document-profile-contract.md`.
+
 **Ordering rationale:** `IncludeExpansion` must run before `PreEngineSugaring`
 because included files may contain cross-references that `PreEngineSugaring`
 needs to index (it seeds `RefTypeRegistry` and builds `CrossrefIndex`). Both
-must run before `EngineExec`.
+must run before `EngineExec`. The profile checkpoint sits *after*
+`IncludeExpansion` so the recorded `DocumentProfile.includes` reflects the
+already-spliced transitive include set.
 
 **Note on non-QMD files:** Plan 1c restructures the pipeline entry point so
 that `claimsFile` (engine detection Phase 1) runs before `ParseDocument`.

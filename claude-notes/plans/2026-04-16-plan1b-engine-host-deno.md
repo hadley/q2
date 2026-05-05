@@ -88,27 +88,45 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
       methods throw a clear "not available before engine launch" error
       until then. See the "Engine API contract" section below. Store
       the `ExecutionEngineDiscovery` object keyed by engine name. Return
-      `loaded` with `LoadEngineResult` (name, validExtensions,
-      hasPartitionedMarkdown). If `init()` throws, treat as a load
-      failure and return `error`.
-    - `launchEngine` → set `state.context = msg.context` (the same
-      shared `HostState` the QuartoAPI closes over; this unblocks the
-      gated methods for *all* loaded engines). Then call
+      `loaded` with `LoadEngineResult` (name, validExtensions). If
+      `init()` throws, treat as a load failure and return `error`.
+
+      **Idempotent on repeat.** A `loadEngine` for an engine name that
+      is already present in the harness's `Map<engineName, ...>` MUST
+      NOT re-run `import()` or re-call `engine.init?.(quartoAPI)`. The
+      harness returns the cached `LoadEngineResult` directly. If the
+      message's `enginePath` differs from the cached entry's path,
+      respond with `error` ("engine name reused with different path:
+      ${cachedPath} vs ${msg.enginePath}") — config drift is a bug, not
+      a silent overwrite. This idempotency is what lets Plan 1a use
+      naive `OnceLock<...>` for the Rust-side init state without
+      double-checked locking; see Plan 1a Phase 4 "Race-free init via
+      harness idempotency."
+    - `launchEngine` → if the engine is already launched (cached
+      `instance` in the harness's per-engine record), return the cached
+      `LaunchEngineResult` without re-running `engine.launch(context)`.
+      In dev builds, assert that the supplied `context` deeply equals
+      the cached one; in release, silently use the first context.
+      Otherwise: set `state.context = msg.context` (the same shared
+      `HostState` the QuartoAPI closes over; this unblocks the gated
+      methods for *all* loaded engines), then call
       `engine.launch(context)`, store the resulting
-      `ExecutionEngineInstance`. Return `launched` with
-      `LaunchEngineResult` (canFreeze, generatesFigures). In dev
-      builds, assert that `state.context` (if previously set by another
-      engine's launch) hasn't changed — protocol allows per-engine
-      context but in practice all engines share one.
+      `ExecutionEngineInstance`, and return `launched` with
+      `LaunchEngineResult` (canFreeze, generatesFigures). The
+      idempotency rule is critical: `engine.launch()` is the
+      engine-cost step (Julia spawns a 5+s daemon, opens sockets,
+      allocates kernel resources), and double-launching would leak
+      processes / connections. This rule mirrors the `loadEngine` one
+      and is what makes the Rust-side `OnceLock<LaunchEngineResult>`
+      safe under concurrent racers — see Plan 1a Phase 4. In dev
+      builds, also assert that `state.context` (if previously set by
+      another engine's launch) hasn't changed — protocol allows
+      per-engine context but in practice all engines share one.
     - `claimsLanguage` / `claimsFile` → call discovery methods on the loaded
       engine. Engine must be loaded; not required to be launched.
     - `markdownForFile` → call `instance.markdownForFile(file)` (non-QMD files
       only); serialize the MappedString result with `source_map` for
       `markdownForFileResult`. Engine must be launched.
-    - `partitionedMarkdown` → call `instance.partitionedMarkdown(file, format?)`
-      if implemented; else respond with an `error` (no harness fallback
-      — see "PartitionedMarkdown receive contract" below). Engine must
-      be launched.
     - `execute` → see below for the dependencies-folding flow. Engine must
       be launched.
     - `intermediateFiles` → call `instance.intermediateFiles(input)` if
@@ -122,11 +140,14 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
 
 - [ ] **Lifecycle methods deliberately NOT on the protocol.** Q1's
     `filterFormat`, `executeTargetSkipped`, `postprocess`, `canKeepSource`,
-    `postRender`, and `dependencies` are not protocol messages. The harness
-    does NOT dispatch them as top-level messages. `dependencies` is folded
-    into `execute` (see the next item). The other Q1 lifecycle hooks have
-    no q2 caller and are deferred — when q2 grows callers, they'll appear
-    here as new message types.
+    `postRender`, `dependencies`, and `partitionedMarkdown` are not
+    protocol messages. The harness does NOT dispatch them as top-level
+    messages. `dependencies` is folded into `execute` (see the next
+    item). `partitionedMarkdown` is subsumed by q2's `DocumentProfile`
+    checkpoint plus filter-aware `markdown_for_file` (see
+    `claude-notes/plans/2026-04-23-ipynb-filters-and-engine-partitioning.md`).
+    The other Q1 lifecycle hooks have no q2 caller and are deferred —
+    when q2 grows callers, they'll appear here as new message types.
 
 - [ ] **Execute dispatch with dependencies folding:**
     1. Call `instance.target()` if implemented (harness-internal), passing
@@ -135,7 +156,42 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
        `ExecutionTarget` for `execute()`. If not implemented, construct
        `ExecutionTarget` from `TsExecuteOptions` fields (source_path, input
        wrapped as MappedString, pre-extracted metadata).
-    2. Construct Q1's `Format` object from `TsFormatInfo`.
+    2. Construct Q1's nested `Format` object from `TsFormatInfo`. The
+       harness imports Q1's canonical key-classification lists from
+       `@quarto/api` (mirrored from Q1's
+       `src/config/constants.ts`):
+       `kExecuteDefaultsKeys`, `kRenderDefaultsKeys`, `kPandocDefaultsKeys`,
+       `kIdentifierDefaultsKeys`. Partition rule (applied to
+       `TsFormatInfo.metadata`):
+       - For each `(key, value)` in the flat metadata map:
+         - If `key ∈ kExecuteDefaultsKeys` → place under `format.execute`.
+         - Else if `key ∈ kRenderDefaultsKeys` → `format.render`.
+         - Else if `key ∈ kPandocDefaultsKeys` → `format.pandoc`.
+         - Else if `key ∈ kIdentifierDefaultsKeys` → `format.identifier`
+           (merged with the explicitly-shipped triple from
+           `TsFormatInfo.identifier` — the explicit triple wins on overlap;
+           in dev builds, assert no overlap).
+         - Otherwise → place under `format.metadata` (the Q1 catch-all).
+       - The four lists are non-overlapping in Q1; partitioning is
+         deterministic.
+       - Keys partitioned into `format.execute/render/pandoc` are also
+         visible from `format.metadata` if the engine looks there — Q1's
+         own metadata layer is a flat record that mirrors what the
+         partitioning spread out, and engines occasionally read both.
+         Match this by leaving the original key in `format.metadata`
+         alongside its partitioned copy.
+       - **Why the harness, not Rust:** the lists ARE Q1, defined in Q1's
+         `constants.ts` and ported into `@quarto/api/config/constants`.
+         Keeping them on the side that already speaks Q1's vocabulary
+         means automatic key-set updates when we sync `@quarto/api` from
+         Q1, no Rust-side translation table to maintain. See Plan 1a's
+         appendix discussion of `TsFormatInfo` for the full rationale.
+       - **Where in `@quarto/api`:** Plan 2 owns this. The lists land in
+         `ts-packages/quarto-api/src/config/constants.ts` (matching Q1's
+         path), exported via the `@quarto/api/config` subpath. If Plan 2
+         hasn't landed at the time Plan 1b is implemented, ship the
+         lists inline in the harness as a temporary measure with a TODO
+         pointing to Plan 2's eventual home.
     3. Call `instance.execute(options)`, get back an `ExecuteResult` in
        Q1's shape.
     4. **If the result has `engineDependencies` and the engine implements
@@ -173,22 +229,6 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
     future engine genuinely needs target() memoization, it can implement
     the cache itself in module scope where it has full visibility into
     what the cookie depends on.
-
-- [ ] **`partitionedMarkdown` receive contract.** The harness only
-    receives `partitionedMarkdown` for engines that advertised
-    `has_partitioned_markdown: true` in their `LoadEngineResult` —
-    `TsEngine` (Plan 1a Phase 4) gates its protocol send on that flag
-    and falls through to the Rust trait default (`partition_via_ast`)
-    otherwise. So a `partitionedMarkdown` message arriving for an
-    engine that doesn't implement the method indicates either a
-    discovery-surface lie or a future caller that bypassed `TsEngine`
-    — both are bugs. Respond with a clean `error`:
-    `Engine '{name}' received partitionedMarkdown request but does
-    not implement partitionedMarkdown(). Either set
-    has_partitioned_markdown=false in your discovery surface, or
-    implement the method.` No silent fallback to
-    `partition(markdownForFile(...))` — Plan 1a's Rust-side
-    `partition_via_ast` is the canonical fallback path.
 
 - [ ] **No cooperative cancellation.** The harness installs no SIGINT
     handler and does not pass an `AbortSignal` to the engine. When q2
@@ -391,12 +431,27 @@ not a Q1-style global. The contract:
 - [ ] **MappedString serialization for `markdownForFile` (Deno → Rust):**
     When an engine converts a non-QMD file to QMD via `markdownForFile`, the
     result is a `MappedString` with provenance back to the original file.
-    The harness serializes this mapping by walking the output text, calling
-    `.map()` to find contiguous ranges mapping to the same file with sequential
-    offsets, and emitting `TsSourceMapEntry` values. The Rust side converts
-    these entries to `SourceInfo::Concat` and attaches it to the AST parsed
-    from the generated QMD, enabling error positions in the original `.jl`/`.py`
-    file rather than in ephemeral generated text.
+    The harness serializes this mapping by walking the `MappedString`'s
+    underlying piece structure and emitting **one `TsSourceMapEntry` per
+    piece** — same shape and same rule as the Rust side's flattening of
+    `SourceInfo::Concat::pieces` (Plan 1a appendix, "Source-map
+    flattening"). Each piece becomes one entry with `(start, length, file,
+    file_offset)` derived from the piece's offset in the output and its
+    mapped position in the source.
+
+    **No coalescing.** Adjacent entries that happen to be contiguous in
+    both output offset and source offset are NOT merged. The piece
+    boundaries reflect the meaningful provenance structure the engine
+    produced; coalescing would lose information that the Rust side
+    deliberately preserves on its symmetric path. The cost of more
+    entries is borne by the wire (negligible — entries are small fixed
+    structs) and by the Rust-side reconstruction of `SourceInfo::Concat`
+    (also negligible — it's a linear walk).
+
+    The Rust side converts these entries to `SourceInfo::Concat` and
+    attaches it to the AST parsed from the generated QMD, enabling error
+    positions in the original `.jl`/`.py` file rather than in ephemeral
+    generated text.
 
 - [ ] Create `src/engine-loader.ts`:
   - Dynamically import the engine module: `await import(toFileUrl(path))`
@@ -461,6 +516,14 @@ The engine-host-deno harness is bundled into a single `.js` file using **esbuild
 2. The bundle is checked into git (like `quarto-system-runtime/js/dist/ejs-bundle.js`)
 3. `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary (path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s reach the repo root)
 4. At runtime, write the embedded string to a temp file, run `deno run --allow-all <tempfile>`
+
+**Subprocess lifetime.** The bundle is loaded once per `TsEngineHost`
+instance, and that host is project-scoped — one Deno subprocess covers
+both Pass 1 and Pass 2 of a project render and every per-file
+`StageContext`. Spawn is lazy (deferred until the first protocol
+round-trip). See Plan 1c "Move `EngineRegistry` and `Arc<TsEngineHost>`
+to `ProjectContext`" for ownership details and the grand plan's
+"Project-render integration" for the lifecycle picture.
 
 **Forward-looking bundle composition.** Once Plans 2 and 3 land, the
 engine-host-deno bundle includes `@quarto/api` (all subpaths — text,
@@ -527,8 +590,7 @@ documentation is intentionally deferred.
   esbuild.config.mjs, tsconfig
 - [ ] Harness dispatches every protocol message type from Plan 1a's `ToEngine`
   enum (`LoadEngine`, `LaunchEngine`, `Shutdown`, `ClaimsLanguage`,
-  `ClaimsFile`, `MarkdownForFile`, `PartitionedMarkdown`, `Execute`,
-  `IntermediateFiles`)
+  `ClaimsFile`, `MarkdownForFile`, `Execute`, `IntermediateFiles`)
 - [ ] Two-step lifecycle works: `LoadEngine` produces a discovery surface
   without launching; `LaunchEngine` produces an instance; messages requiring
   the wrong state return a clear error
@@ -536,10 +598,9 @@ documentation is intentionally deferred.
 - [ ] `dependencies()` folded into `execute`: harness calls it when
   `engineDependencies` is present, materializes files, returns q2-shaped
   `htmlDependencies` on `executeResult`
-- [ ] `partitionedMarkdown` returns a clean protocol `error` if the
-  message arrives for an engine that didn't advertise
-  `has_partitioned_markdown` (no silent fallback; canonical fallback
-  is Rust-side `partition_via_ast` per Plan 1a, gated by `TsEngine`)
+- [ ] `partitionedMarkdown` is **not** dispatched by the harness — it is
+  not a protocol message in q2 (`DocumentProfile` covers the Q1 use
+  cases; see grand plan and ipynb-filters research plan)
 - [ ] MappedString rehydration from `source_map` works end-to-end — a
   `.map(index)` call returns `{ index, originalString }` pointing at the
   correct file and offset even through include boundaries; the

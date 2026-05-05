@@ -361,9 +361,20 @@ file, provides QMD text via `markdownForFile`, and that text enters the
 pipeline. For TS engines, this requires the Deno subprocess to be running
 — it's lazily spawned on first `claimsFile` query.
 
-- [ ] **Move `EngineRegistry` from `EngineExecutionStage` into `StageContext`.**
-  Currently `EngineExecutionStage` owns the registry (created with built-ins only in
-  `new()`). Move it to `StageContext` where it's built during `StageContext::new()`:
+- [ ] **Move `EngineRegistry` and `Arc<TsEngineHost>` to `ProjectContext`.**
+  Currently `EngineExecutionStage` owns the registry (created with built-ins
+  only in `new()`). Project rendering (post-merge with `main`) puts every
+  per-file render through its own `StageContext`, so the registry — and the
+  shared subprocess host inside it — must live above `StageContext` to be
+  shared across passes and across files.
+
+  Build them once at `ProjectContext` construction time. Extension discovery
+  is already a `ProjectContext` concern (`ctx.extensions`), so registry
+  construction is the natural pairing for that data.
+
+  Construction sequence (executed by `ProjectContext::new` or its caller,
+  after extensions are discovered):
+
   1. Construct `Arc::new(TsEngineHost::new())` once. The subprocess is
      **not** spawned here — `TsEngineHost::new` is cheap; first
      `ensure_started()` (triggered by the first protocol round-trip)
@@ -374,7 +385,8 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   3. Add a `runtime_name → extension_id` alias map field on the
      registry. Empty at construction; populated lazily as TS engines
      are loaded (see registration step 5 below and Phase 4 of Plan 1a).
-  4. Scan `ctx.extensions` for engine contributions (`contributes.engines`).
+  4. Scan project extensions (`ctx.extensions`) for engine contributions
+     (`contributes.engines`).
   5. For each `EngineContribution::External`, create a `TsEngine`
      instance — clone the `Arc<TsEngineHost>` into it, copy the
      `name` / `language_hints` / `file_extension_hints`. Register it
@@ -385,11 +397,30 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   7. Apply Q1-faithful ordering (see the dedicated step further below).
   8. Validate every name in the user-specified order is registered;
      hard error if not.
-  9. Store the result as `ctx.registry: EngineRegistry`.
+  9. Store the result on `ProjectContext` as
+     `pub registry: Arc<EngineRegistry>`. (The `Arc` wraps the
+     registry so that per-file `StageContext` clones are cheap and
+     share the same registry instance.) The `Arc<TsEngineHost>` lives
+     inside the registry's `TsEngine` instances; the `EngineRegistry`
+     value itself is the shared root.
+
+  **Per-file threading.** `StageContext` gains
+  `pub registry: Arc<EngineRegistry>` and is populated when the
+  per-file `RenderContext` builds its `StageContext` (see
+  `crates/quarto-core/src/pipeline.rs::run_pipeline`, which already
+  follows this pattern for `project_index` and `resource_resolver`).
   `EngineExecutionStage` becomes stateless — its `run()` reads
   `ctx.registry`. Remove the `registry` field from
   `EngineExecutionStage`; the `with_registry()` test constructor is
-  replaced by tests that build a `StageContext` with a custom registry.
+  replaced by tests that build a `ProjectContext` with a custom
+  registry and let it flow into `StageContext` naturally.
+
+  **Why `ProjectContext`, not `ProjectPipeline`.** `ProjectContext`
+  is the carrier already shared across single-doc and project
+  renders; placing the registry there keeps the `Arc<TsEngineHost>`
+  reachable for both flows without `ProjectPipeline` having to be
+  the only constructor. Single-doc renders go through
+  `DefaultProjectType` and pick up the registry the same way.
 
 - [ ] **Add `claimed_engine_name: Option<String>` to `StageContext`.**
   Set by the pre-parse stage (below) when an engine claims a file via `claimsFile`.
@@ -553,9 +584,13 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   languages and their classes, rather than regex. Quarto 1 uses
   `languagesWithClasses()` regex on raw markdown; we should use the parsed
   tree-sitter AST instead.
-- [ ] `claimsFile` results are NOT cacheable — implementations may inspect file content
-  (e.g., Julia engine reads the file to check for percent script `# %%` markers).
-  Cache `claimsLanguage` results per engine per `(language, first_class)` pair.
+- [ ] **Cache `claimsFile` results per render**, keyed on canonical path.
+  Implementations may inspect file content (e.g., Julia engine reads the
+  file to check for percent script `# %%` markers), but file contents
+  don't change during a single render, so caching across the project
+  scan is safe. See Plan 1a Phase 4 for the `claims_file_cache` field
+  on `TsEngine` and its `ProjectContext`-scoped lifetime. **Cache
+  `claimsLanguage` results** per engine per `(language, first_class)` pair.
 - [ ] When a document has an explicit `engine: julia` in YAML, skip discovery entirely
   — just look up the engine by name in the registry. This is the common case and
   requires zero subprocess calls.
@@ -707,18 +742,16 @@ the rest. See Plan 0's "Open Question: Error remapping responsibility"
 for the broader open question of who actually consumes resolved
 positions.
 
-### Partition fallback: Rust trait default is canonical
+### No `partitioned_markdown` on the q2 trait
 
-Plan 1a's trait default for `partitioned_markdown` (using
-`partition_via_ast`) is the canonical fallback when a TS engine
-doesn't implement `partitionedMarkdown`. `TsEngine::partitioned_markdown`
-gates its protocol send on `LoadEngineResult.has_partitioned_markdown`,
-so the message is never sent to the harness for engines that don't
-advertise the method. Plan 1b's harness deliberately does **not**
-provide its own fallback for `partitionedMarkdown` — if the message
-arrives for an engine without the method, the harness responds with a
-clear protocol error (engine's discovery surface lied or a future
-caller bypassed `TsEngine`; both are bugs).
+Q1's `ExecutionEngineInstance.partitionedMarkdown` is **not** ported to
+the q2 trait or protocol. `DocumentProfile` (the post-merge,
+pre-mutation pipeline checkpoint introduced by the website epic on
+`main`) carries the title, heading, and draft data Q1 read via
+`partitionedMarkdown.yaml/headingText/draft`, and Q1's pre-execute
+filter-YAML harvest folds into the natural `MetadataMergeStage`
+cascade once filters run inside `markdown_for_file`. See
+`claude-notes/plans/2026-04-23-ipynb-filters-and-engine-partitioning.md`.
 
 ### Open: distribution of build-ts-extension assets
 
@@ -769,8 +802,16 @@ but is a natural follow-on.
   list → hard error listing available engines (matches Q1 engine.ts:275–283).
   Two contributors registering the same name → hard error (q2 strengthens
   Q1's silent-replace asymmetry).
-- [ ] `EngineRegistry` (with alias map) lives in `StageContext`, populated with extension engines
-- [ ] `Arc<TsEngineHost>` constructed once in `StageContext::new()` and shared across all `TsEngine` instances; subprocess not spawned until first need
+- [ ] `EngineRegistry` (with alias map) lives on `ProjectContext` as
+  `Arc<EngineRegistry>` and is populated with extension engines at
+  `ProjectContext::new` time (or its caller); per-file `StageContext`
+  receives a clone via `RenderContext` threading
+- [ ] `Arc<TsEngineHost>` is constructed once at `ProjectContext`
+  build time, lives inside the registry's `TsEngine` instances, and
+  is shared across every per-file `StageContext` in both Pass 1 and
+  Pass 2; subprocess not spawned until first protocol round-trip
+- [ ] Single-doc renders use `DefaultProjectType` and pick up the
+  same registry/host plumbing; no special case
 - [ ] `KNOWN_ENGINES` constant and `is_known_engine()` function removed; detection uses registry dynamically
 - [ ] `LoadedSource` extended with `conversion: Option<ConversionProvenance>` (carrying original bytes + conversion `SourceInfo`)
 - [ ] `EngineClaimsFileStage` runs before `ParseDocumentStage`; built-in engines decline file claims (deferred to future work); TS engines claim via `claimsFile`/`markdownForFile` end-to-end (covered by the echo `.echo` fixture)
@@ -779,7 +820,6 @@ but is a natural follow-on.
 - [ ] 4-phase engine detection works: file extension → YAML → language scan → Jupyter fallback (unclaimed langs) / markdown (no code)
 - [ ] `EngineHostContext` populated from documented field-source table (incl. two new `SystemRuntime` methods: `is_interactive` and `running_in_ci`)
 - [ ] Echo engine integration test exercises **both** discovery paths: language claim (`{echo}` blocks in `.qmd`) and file claim (`.echo` whole-file)
-- [ ] `partitionedMarkdown` harness fallback removed; protocol error returned cleanly if engine doesn't implement
 - [ ] Tests requiring Deno are skipped if Deno is absent (runtime `has_deno()`
   check with early return, matching the pandoc test pattern)
 - [ ] All existing tests pass (no regressions)

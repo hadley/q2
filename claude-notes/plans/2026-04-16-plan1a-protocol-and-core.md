@@ -40,12 +40,18 @@ Define the message types used between Rust and Deno. Both sides need matching de
 
   **Design principle (from Plan 0 discussion):** q2 owns the rendering
   pipeline — parsing, include expansion, AST serialization. The engine
-  owns file-format-specific knowledge (percent scripts, spin scripts)
-  and code execution. `markdownForFile` and `partitionedMarkdown` are
-  in the protocol because the engine knows how to read its own file
-  formats and may run filters (ipynb-filters) before partitioning.
-  `target()` is harness-internal — q2 constructs execution targets
-  from its AST natively.
+  owns file-format-specific knowledge (percent scripts, spin scripts,
+  notebook conversion, ipynb-filter execution) and code execution.
+  `markdownForFile` is in the protocol because the engine knows how to
+  read its own file formats and is the single point where any
+  format-specific filtering happens before content enters q2's parse →
+  merge → profile pipeline. `target()` is harness-internal — q2
+  constructs execution targets from its AST natively.
+  `partitionedMarkdown` is **not** in the protocol — q2's
+  `DocumentProfile` checkpoint covers Q1's project-indexing use, and
+  the format-resolution YAML harvest folds into `MetadataMergeStage`
+  once filtering happens inside `markdownForFile`. See the
+  ipynb-filters research plan.
 
   **Shared subprocess model:** One Deno process hosts all TS engine extensions.
   Every message (except `Shutdown`) carries an `engine: String` field to route
@@ -55,10 +61,10 @@ Define the message types used between Rust and Deno. Both sides need matching de
   produce the `ExecutionEngineInstance` (engine-cost — Julia: 5+s; mermaid-style:
   ~0). Discovery messages (`ClaimsLanguage`/`ClaimsFile`) only require the
   module to be loaded; instance methods (`Execute`, `MarkdownForFile`,
-  `PartitionedMarkdown`, `IntermediateFiles`) require it to be launched. This
-  matches Q1's two-tier interface (`ExecutionEngineDiscovery` →
-  `ExecutionEngineInstance`) and avoids paying launch cost during project scans
-  that never execute the engine.
+  `IntermediateFiles`) require it to be launched. This matches Q1's two-tier
+  interface (`ExecutionEngineDiscovery` → `ExecutionEngineInstance`) and
+  avoids paying launch cost during project scans that never execute the
+  engine.
 
   This shared-subprocess model avoids spawning N Deno processes — important
   because Julia is bundled, so anyone with an additional TS engine has at least
@@ -105,8 +111,6 @@ Define the message types used between Rust and Deno. Both sides need matching de
       // === Instance methods — need LaunchEngine ===
       #[serde(rename = "markdownForFile")]
       MarkdownForFile { engine: String, file: String },
-      #[serde(rename = "partitionedMarkdown")]
-      PartitionedMarkdown { engine: String, file: String, format: Option<TsFormatInfo> },
       #[serde(rename = "execute")]
       Execute { engine: String, options: TsExecuteOptions },
       #[serde(rename = "intermediateFiles")]
@@ -139,8 +143,6 @@ Define the message types used between Rust and Deno. Both sides need matching de
       // === Instance method responses ===
       #[serde(rename = "markdownForFileResult")]
       MarkdownForFileResult { result: TsMappedStringWithMap },
-      #[serde(rename = "partitionedMarkdownResult")]
-      PartitionedMarkdownResult { result: TsPartitionedMarkdown },
       #[serde(rename = "executeResult")]
       ExecuteResult { result: TsExecuteResult },
       #[serde(rename = "intermediateFilesResult")]
@@ -156,7 +158,7 @@ Define the message types used between Rust and Deno. Both sides need matching de
   | `claimsFile(file, ext)` | `ClaimsFile` → `ClaimsFileResult` | Discovery; needs LoadEngine only. May read file content. |
   | `markdownForFile(file)` | `MarkdownForFile` → `MarkdownForFileResult` | Non-QMD files only (percent scripts, etc.). For QMD files, q2 handles parsing directly. Needs LaunchEngine. |
   | `target(file, quiet, md)` | **Harness-internal** | Not a protocol message or Rust trait method. The harness checks if the TS engine implements `target()`, calls it if so, uses the result (including opaque `data` cookie) to build `ExecutionTarget` for `execute()`. All Deno-side — q2 never sees target() results. If engine doesn't implement it, harness constructs from `TsExecuteOptions` fields. |
-  | `partitionedMarkdown(file, fmt)` | `PartitionedMarkdown` → `PartitionedMarkdownResult` | Also on Rust `ExecutionEngine` trait. Default impl in q2 is `partition_via_ast` (parse via pampa, extract yaml/heading/body, re-serialize via `write_with_source_info`). Jupyter overrides for ipynb-filter support. See [ipynb-filters research plan](2026-04-23-ipynb-filters-and-engine-partitioning.md). |
+  | `partitionedMarkdown(file, fmt)` | **Deferred** | Not a q2 protocol message and not on the q2 trait. Q1's two callers — project indexing (listings, sidebars, navbars, link rewriting) and pre-execute filter-YAML harvest — are subsumed by q2's `DocumentProfile` checkpoint and the natural `MetadataMergeStage` cascade. ipynb-filter support folds into `markdown_for_file`. See [ipynb-filters research plan](2026-04-23-ipynb-filters-and-engine-partitioning.md) for the rationale and trade-offs. |
   | `execute(options)` | `Execute` → `ExecuteResult` | Core execution. Harness folds `dependencies()` into this round-trip — see the dependencies translation note below. |
   | `dependencies(options)` | **Harness-internal** | Q1's deferred `engineDependencies` → `PandocIncludes` resolution. The harness calls `engine.dependencies(...)` itself when an execute response includes `engineDependencies`, and merges the resolved files into `executeResult.htmlDependencies`. Not a protocol message; q2 receives the resolved q2-shaped form. |
   | `intermediateFiles(input)` | `IntermediateFiles` → `IntermediateFilesResult` | File list query. Needs LaunchEngine. |
@@ -180,21 +182,20 @@ Define the message types used between Rust and Deno. Both sides need matching de
 
   **Message envelope tests** (verify `type` tag and camelCase field names):
   - Test each `ToEngine` variant: `LoadEngine`, `LaunchEngine`, `Shutdown`,
-    `ClaimsLanguage`, `ClaimsFile`, `MarkdownForFile`, `PartitionedMarkdown`,
-    `Execute`, `IntermediateFiles`
+    `ClaimsLanguage`, `ClaimsFile`, `MarkdownForFile`, `Execute`,
+    `IntermediateFiles`
   - Test each `FromEngine` variant: `Loaded`, `Launched`, `Error`,
     `ClaimsLanguageResult`, `ClaimsFileResult`, `MarkdownForFileResult`,
-    `PartitionedMarkdownResult`, `ExecuteResult`, `IntermediateFilesResult`
+    `ExecuteResult`, `IntermediateFilesResult`
 
   **Data type round-trip tests:**
-  - `LoadEngineResult` — name, valid_extensions, has_partitioned_markdown
+  - `LoadEngineResult` — name, valid_extensions
   - `LaunchEngineResult` — can_freeze, generates_figures
   - `EngineHostContext` — with and without project_dir
   - `TsMappedStringWithMap` — with and without file_name, with source_map entries
   - `TsSourceMapEntry` — verify serialization of byte-range pieces
-  - `TsFormatInfo` — with categorized HashMap sections populated
+  - `TsFormatInfo` — `identifier` populated, `metadata` map populated; round-trip preserves key order in stable iterator-tests
   - `TsFormatIdentifier` — all fields
-  - `TsPartitionedMarkdown` — all fields populated, with and without yaml/heading
   - `TsMetadataValue` — each variant (String, Bool, Number, Array, Map, Null)
   - `TsExecuteOptions` — verify metadata map and source_map serialization
   - `TsExecuteResult` — all optional fields present, then all absent;
@@ -223,12 +224,16 @@ Define the message types used between Rust and Deno. Both sides need matching de
   **q2-side construction is confined to `TsEngine`.** All `TsMetadataValue`,
   `TsFormatInfo`, `TsSourceMapEntry`, etc. are constructed inside
   `crates/quarto-core/src/engine/ts_engine.rs` from q2-native sources:
-  - `metadata` ← extracted from `DocumentAst.meta` (`ConfigValue`) at
-    `EngineExecutionStage` time, converted to `HashMap<String, TsMetadataValue>`.
-  - `format` ← extracted from `StageContext.format` (q2-native `Format`),
-    converted to `TsFormatInfo` using Quarto 1's key classification lists
-    (kExecuteDefaultsKeys, kRenderDefaultsKeys, kPandocDefaultsKeys).
-  - `params` ← extracted from `metadata.params` if present.
+  - `format.metadata` ← extracted from `DocumentAst.meta` (`ConfigValue`)
+    at `EngineExecutionStage` time, converted to
+    `HashMap<String, TsMetadataValue>` per the conversion rules in the
+    "ConfigValue → TsMetadataValue" appendix section. **Single flat
+    map** — no Rust-side partition into execute/render/pandoc/metadata
+    sub-buckets. The harness performs that partition using Q1's
+    canonical key lists from `@quarto/api`.
+  - `format.identifier` ← built from `StageContext.format` (q2-native
+    `Format`): `target_format`, `display_name`, `extension_name → base_format`.
+  - `params` ← extracted from `format.metadata["params"]` if present.
   - `source_map` ← flattened from `ExecutionContext.source_info` (Plan 0).
   - `handled_languages` ← from a shared constant `HANDLED_LANGUAGES`
     (see Phase 4); knitr's existing `KnitrExecuteParams.handled_languages`
@@ -237,7 +242,8 @@ Define the message types used between Rust and Deno. Both sides need matching de
   No Ts* protocol type is constructed outside `ts_engine.rs`. The trait,
   `ExecutionContext`, and `ExecuteResult` see only q2-native types.
 
-  Fields used by the Julia engine (our validation target):
+  Fields used by the Julia engine (our validation target) — all reads
+  happen on the harness side after partition:
   - `format.execute["daemon"]`, `["fig-format"]`, `["fig-dpi"]`
   - `format.render["keep-hidden"]`, `["fig-pos"]`, `["produce-source-notebook"]`
   - `format.pandoc["to"]`
@@ -298,10 +304,23 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
       pub fn shutdown(&self) -> Result<()>;
   }
   ```
-  The `TsEngineHost` is **shared across all TS engines** in a project render.
-  It is owned by the `EngineRegistry` (in `StageContext`) as an
-  `Arc<TsEngineHost>`. Each `TsEngine` holds a clone of the `Arc`.
+  The `TsEngineHost` is **shared across all TS engines** in a project
+  render and across both passes of project rendering (Pass 1's
+  `EngineClaimsFileStage` may trigger spawn; Pass 2's
+  `EngineExecutionStage` reuses the running subprocess). It lives
+  inside `EngineRegistry`'s `TsEngine` instances as `Arc<TsEngineHost>`
+  clones, and the registry itself is owned by `ProjectContext` as
+  `Arc<EngineRegistry>` — built once when extensions are discovered and
+  threaded through `RenderContext`/`StageContext` into every per-file
+  pipeline. See Plan 1c for the construction-site details. Single-doc
+  renders use `DefaultProjectType` and follow the same path.
 
+- [ ] **Ship the placeholder bundle file** at
+    `ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js`. Plan 1a
+    creates this file (and the parent directories) with the placeholder
+    content shown in "Bundle embedding" below. Commit it to git so
+    `include_str!` succeeds in fresh clones. Plan 1b replaces the file
+    contents (not the path) with the real esbuild output.
 - [ ] Spawn Deno with: `deno run --allow-all <engine-host-deno.js>`
   - `--allow-all` because engine extensions need file/net/process access
   - Consider more granular permissions later
@@ -315,7 +334,7 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
 - [ ] **Per-request timeouts.** Each protocol round-trip has its own timeout window:
     - Discovery (`LoadEngine`, `ClaimsLanguage`, `ClaimsFile`): **10s fixed**.
       `LoadEngine` should be ~50ms; claims_* near-instant; 10s is generous.
-    - Instance methods (`LaunchEngine`, `MarkdownForFile`, `PartitionedMarkdown`,
+    - Instance methods (`LaunchEngine`, `MarkdownForFile`,
       `IntermediateFiles`): use the execute timeout.
     - `Execute`: **default 5min**, configurable via `execute.timeout` in
       `_quarto.yml` or document frontmatter (in seconds).
@@ -354,17 +373,21 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
 - [ ] Write test: malformed stdout output → subprocess killed, clear diagnostic
     naming `console.log`/`console.info` as likely cause
 
-### Phase 3: ExecutionEngine trait — discovery + file conversion + partitioning
+### Phase 3: ExecutionEngine trait — discovery + file conversion
 
-Extend the `ExecutionEngine` trait with discovery, `markdown_for_file`, and
-`partitioned_markdown`. **All trait surface uses q2-native types only.**
+Extend the `ExecutionEngine` trait with discovery and `markdown_for_file`.
+**All trait surface uses q2-native types only.**
+
 Q1's other lifecycle hooks (`filterFormat`, `executeTargetSkipped`,
-`postprocess`, `canKeepSource`, `postRender`, `dependencies`) are intentionally
-**not** added to the trait — they have no q2 callers, and adding them would
-require designing q2-native equivalents for protocol-only types
-(`TsExecutionTarget`, `TsRenderOptions`, etc.) without a real second
-implementer to pin them against. When q2 grows callers, they'll appear at
-both layers (trait method + protocol message) using q2-native types.
+`postprocess`, `canKeepSource`, `postRender`, `dependencies`,
+`partitionedMarkdown`) are intentionally **not** added to the trait.
+For most of them, no q2 caller exists, and adding q2-native equivalents
+without a real second implementer would calcify the design prematurely.
+For `partitionedMarkdown` specifically, q2's pipeline shape replaces the
+need: `DocumentProfile` (post-merge, pre-mutation checkpoint) carries
+the title/heading/draft data project-scoped features read, and
+filter-aware notebook conversion folds into `markdown_for_file`. See
+`claude-notes/plans/2026-04-23-ipynb-filters-and-engine-partitioning.md`.
 
 **Quarto 1 references:**
 - `ExecutionEngineDiscovery` in `src/execute/types.ts` — discovery interface
@@ -419,108 +442,6 @@ both layers (trait method + protocol message) using q2-native types.
     resolved q2-shaped `Vec<HtmlDependency>` on `ExecuteResult`, not the
     deferred map.
 
-- [ ] Define `PartitionedMarkdown` Rust struct (q2-native, in
-  `crates/quarto-core/src/engine/partitioned.rs`):
-  ```rust
-  use quarto_pandoc_types::{Attr, ConfigValue};
-
-  /// A file's markdown split into structured parts.
-  /// q2-native equivalent of Quarto 1's PartitionedMarkdown.
-  pub struct PartitionedMarkdown {
-      /// Parsed YAML frontmatter (None if no frontmatter present).
-      pub yaml: Option<ConfigValue>,
-      /// Text of the first heading (None if no heading).
-      pub heading_text: Option<String>,
-      /// Pandoc attributes of the first heading (id, classes, key-values).
-      /// `Some(attr)` whenever a heading was found, even if the attr
-      /// itself is empty.
-      pub heading_attr: Option<Attr>,
-      /// Whether the document contains an explicit `:::{#refs}` div
-      /// (the bibliography placeholder). Matches Q1 semantics — this
-      /// is NOT about inline `@cite` references.
-      pub contains_refs: bool,
-      /// Markdown body with the YAML block AND the first heading line
-      /// removed (pre-heading content is preserved).
-      pub markdown: String,
-      /// Markdown body with the YAML block removed (first heading kept).
-      pub src_markdown_no_yaml: String,
-  }
-  ```
-  `heading_attr` uses the existing `quarto_pandoc_types::Attr` tuple
-  (`(id, classes, keyvalue)`). No new `PandocAttr` struct is introduced.
-  `TsEngine` translates `TsPandocAttr.keyvalue: Vec<(String, String)>` into
-  `Attr.2: LinkedHashMap` at the boundary (last-write-wins on duplicate
-  keys, with a diagnostic if duplicates occur).
-
-  **Behavioral note vs Q1.** Q1's `markdown` and `src_markdown_no_yaml`
-  fields are byte-for-byte slices of the source. Our AST-based default
-  re-serializes via pampa's QMD writer, so the output may have normalized
-  formatting (fence styles, attribute order, whitespace) while remaining
-  semantically equivalent. Project-index-style consumers don't care; this
-  is documented as a deliberate Q1-incompatible difference.
-
-- [ ] Add **`partition_via_ast` utility** in
-  `crates/quarto-core/src/engine/partitioned.rs`:
-  ```rust
-  /// Default implementation strategy for partitioned_markdown.
-  /// Parses to AST, extracts metadata + first heading, re-serializes body
-  /// using pampa's `write_with_source_info` (Plan 0).
-  pub fn partition_via_ast(
-      content: &[u8],
-      file_path: &Path,
-  ) -> Result<PartitionedMarkdown, ExecutionError>;
-  ```
-  Implementation outline:
-  1. `pampa::readers::qmd::read(content, ..., file_path.to_string_lossy(),
-     ...)` → `(Pandoc, ASTContext, _warnings)`.
-  2. `yaml = if pandoc.meta.value.is_empty() { None } else
-     { Some(meta_to_config_value(&pandoc.meta)) }`.
-  3. Find first `Block::Header`: extract `heading_text` (stringified
-     inlines), `heading_attr` (clone the header's `Attr`); produce
-     `blocks_minus_heading` (the rest of the blocks with that single
-     header removed — pre-heading blocks kept).
-  4. `contains_refs`: `pandoc.blocks.iter().any(|b| matches!(b, Block::Div(d)
-     if d.attr.0 == "refs"))`.
-  5. Serialize `Pandoc { meta: empty, blocks: blocks_minus_heading }` via
-     `pampa::writers::qmd::write_with_source_info` → `markdown`.
-  6. Serialize `Pandoc { meta: empty, blocks: pandoc.blocks }` via
-     same → `src_markdown_no_yaml`.
-
-  Three small free helpers alongside (~30 lines + tests):
-  - `meta_to_config_value(&Meta) -> ConfigValue` — wraps the
-    `LinkedHashMap<String, ConfigValue>` as a `ConfigValue::map`.
-  - `strip_first_header(Vec<Block>) -> (Option<(String, Attr)>, Vec<Block>)`
-    — finds and removes the first `Block::Header`.
-  - `stringify_inlines(&[Inline]) -> String` — concatenates the text
-    content for `heading_text`.
-
-- [ ] Add **partitioned markdown method** to the trait with a real default:
-  ```rust
-  /// Partition a file's markdown into yaml/heading/body.
-  /// Default implementation: read the file via `runtime` (or via
-  /// `markdown_for_file` for non-QMD inputs), then `partition_via_ast`.
-  /// Jupyter will override to run ipynb-filters when format is provided
-  /// (see ipynb-filters research plan).
-  fn partitioned_markdown(
-      &self,
-      file: &Path,
-      runtime: &Arc<dyn SystemRuntime>,
-      _format: Option<&Format>,
-  ) -> Result<PartitionedMarkdown, ExecutionError> {
-      let content = if is_qmd_path(file) {
-          runtime.file_read(file)?
-      } else {
-          let (text, _src_info) = self.markdown_for_file(file, runtime)?;
-          text.into_bytes()
-      };
-      partition_via_ast(&content, file)
-  }
-  ```
-  No more `todo!()`. The default works for any QMD file; engines that
-  claim non-QMD files (via `claims_file`) get the conversion via
-  `markdown_for_file`. Jupyter will override for ipynb-filter-aware
-  partitioning.
-
 - [ ] Implement on built-in engines:
   - **JupyterEngine**: no `claims_language` overrides (returns `None`
     for all languages, matching Quarto 1 where Python also relied on
@@ -531,19 +452,21 @@ both layers (trait method + protocol message) using q2-native types.
     the Julia extension. Jupyter still handles all unclaimed
     computational languages via the Phase 4 fallback, so `{julia}`
     blocks without the Julia extension still work via Jupyter's
-    kernel. **`claims_file`, `valid_extensions`, `markdown_for_file`,
-    and `partitioned_markdown` use the trait defaults for now** —
-    Jupyter does not claim `.ipynb` or percent scripts in the scope
-    of these plans. Built-in non-QMD support is documented as future
-    work in Plan 1c (its "Future Work: Built-in engine percent/spin
-    script support" section); doing it well requires a Rust port of
-    Q1's `markdownFromJupyterPercentScript` plus an `.ipynb` parser,
+    kernel. **`claims_file`, `valid_extensions`, and `markdown_for_file`
+    use the trait defaults for now** — Jupyter does not claim
+    `.ipynb` or percent scripts in the scope of these plans. Built-in
+    non-QMD support is documented as future work in Plan 1c (its
+    "Future Work: Built-in engine percent/spin script support"
+    section); doing it well requires a Rust port of Q1's
+    `markdownFromJupyterPercentScript` plus an `.ipynb` parser,
     neither of which has a current q2 consumer. The trait machinery
     is shipped here so that the future implementation is a drop-in.
+    ipynb-filter handling, when implemented, lives inside Jupyter's
+    `markdown_for_file` override (see ipynb-filters research plan).
   - **KnitrEngine**: `claims_language("r") → Some(1)`. **No
     `claims_file` / `valid_extensions` overrides** (same scope
-    decision: spin-script support is future work). Trait defaults for
-    `markdown_for_file` / `partitioned_markdown` for now.
+    decision: spin-script support is future work). Trait default for
+    `markdown_for_file` for now.
   - **MarkdownEngine**: returns defaults (claims nothing).
 
 - [ ] **Promote knitr's hardcoded `["ojs", "mermaid", "dot"]` to a shared
@@ -586,13 +509,7 @@ both layers (trait method + protocol message) using q2-native types.
   `claims_file` tests for built-ins — they use the trait default
   (returns `false`), which is checked once via the trait-default test
   below.
-- [ ] Write tests for `partition_via_ast`: round-trip a QMD file with
-  YAML+heading+body; verify yaml/heading/markdown/src_markdown_no_yaml fields
-  are populated correctly. Verify pre-heading content is preserved in
-  `markdown` (matching Q1 semantics).
-- [ ] Write tests for default `markdown_for_file` returning `NotSupported`,
-  and for default `partitioned_markdown` working end-to-end on QMD input
-  via the trait default.
+- [ ] Write tests for default `markdown_for_file` returning `NotSupported`.
 
 ### Phase 4: TsEngine struct
 
@@ -624,6 +541,14 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
       // Sound iff the engine's claimsLanguage is a pure function of its
       // inputs — see "Cache determinism contract" in design notes.
       claims_language_cache: Mutex<HashMap<(String, Option<String>), Option<i32>>>,
+      // Cache of claims_file(path, ext) results, scoped to one
+      // ProjectContext lifetime (i.e., one render or pre-render scan).
+      // Engines may inspect file content (Julia checks for `# %%`
+      // percent-script markers); without this cache, project scans
+      // re-read the same files for every (file, engine) pair.
+      // Cache key is the canonical path; the ext argument is derived
+      // from the path so it isn't part of the key.
+      claims_file_cache: Mutex<HashMap<PathBuf, bool>>,
       // Static hints from _extension.yml (see Plan 1c).
       // None: not declared by the extension author.
       // Some(empty): explicit "claims none" — silent, no dynamic call.
@@ -634,8 +559,16 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
   ```
   `TsEngine` does NOT own the subprocess — it shares `TsEngineHost` with other
   TS engines via `Arc`. The transport `Mutex` is inside `TsEngineHost`, not
-  `TsEngine`. `Send + Sync` is satisfied because `Arc<TsEngineHost>`,
-  `OnceLock`, and `Mutex<HashMap>` are all `Send + Sync`.
+  `TsEngine`.
+
+  **`Send + Sync` is satisfied at the type level** because `Arc<TsEngineHost>`,
+  `OnceLock`, and `Mutex<HashMap>` are all `Send + Sync`. Required by the
+  existing `Arc<dyn ExecutionEngine>` registry contract (`engine/registry.rs`).
+
+  **Concurrent correctness** under future multi-threaded access (e.g., the
+  rayon-per-worker parallelism the orchestrator's docstring foreshadows) is
+  achieved by Plan 1b's idempotent harness lifecycle handling, not by Rust-side
+  double-checked locking. See "Race-free init via harness idempotency" below.
 
 - [ ] **Two-step lazy lifecycle.** Three internal helpers (not on the trait —
   called from inside trait method impls):
@@ -648,8 +581,45 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     Engine-cost (Julia: 5+s). Required before any instance method.
   - `name()` and `is_available()` are local-only — never touch the
     subprocess.
-  Shutdown is on `TsEngineHost`, not per-engine. Called at end of project
-  render by the `EngineRegistry` (which owns the `Arc<TsEngineHost>`).
+  Shutdown is on `TsEngineHost`, not per-engine. Called at end of
+  project render by `ProjectContext`'s drop / dedicated tear-down path
+  (the registry inside `ProjectContext` is the lifetime root that owns
+  all `Arc<TsEngineHost>` clones).
+
+- [ ] **Race-free init via harness idempotency.** `ensure_loaded` and
+  `ensure_launched` use naive `OnceLock<T>` (read `get()`, send the
+  protocol message, write `set()`) — no `Mutex<()>` for double-checked
+  locking. Today this is correct because the pipeline runs single-threaded
+  (`?Send` async, `pollster::block_on`). Under future multi-threaded
+  access (rayon-per-worker), two callers can race the same `(engine,
+  ensure_loaded)` or `(engine, ensure_launched)` sequence: both pass the
+  `is_none()` check, both serialize through the host's transport mutex
+  one-after-the-other, both land at `set()`. The race is benign because
+  Plan 1b's harness handles repeat `LoadEngine` / `LaunchEngine` for the
+  same engine name idempotently — cache hit, no re-execution of
+  `import()` or `engine.launch(context)`. The late `set()` fails
+  silently (`OnceLock` already initialized); both callers read the same
+  value via `discovery.get().unwrap()` / `instance.get().unwrap()`. Cost
+  under contention is at most one extra round-trip per racer, serialized
+  through the transport mutex. No daemon double-spawn, no kernel
+  resource leak.
+
+  Why not `Mutex<()> + OnceLock<T>` double-checked locking? The
+  closest analog in the q2 tree (`JupyterDaemon` —
+  `crates/quarto-core/src/engine/jupyter/daemon.rs`) uses naive
+  `OnceLock` plus a per-key check in the daemon's session map without
+  init-mutex serialization. Adopting double-checked locking here would
+  introduce a pattern that doesn't exist anywhere else in the codebase.
+  Idempotent lifecycle on the harness side is the right place to put
+  the obligation: the harness already maintains a
+  `Map<engineName, { discovery, instance? }>`, so the work is a few-line
+  contract addition rather than a new Rust idiom.
+
+  **Test:** Plan 1a Phase 4 adds a regression test that races two
+  `ensure_launched` calls (two threads, `Barrier` synchronizing the
+  start), instruments the harness to count `engine.launch()`
+  invocations, and asserts exactly one. The test only fails if Plan 1b's
+  idempotency contract regresses.
 
 - [ ] Implement `ExecutionEngine` trait — all methods that touch the
   subprocess go through `ensure_loaded` or `ensure_launched`:
@@ -660,12 +630,15 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
   - `can_freeze()` → if launched, `self.instance.get().can_freeze`; if not,
     conservative `false` (no subprocess call to find out)
   - `execute(input, ctx)` → `ensure_launched`, build `TsExecuteOptions` from
-    `ctx` (translating `ConfigValue` → `TsMetadataValue`, `Format` →
-    `TsFormatInfo`, `SourceInfo` → `Vec<TsSourceMapEntry>`,
-    `HANDLED_LANGUAGES` constant → `handled_languages`), send `Execute`, recv
-    `ExecuteResult`, translate the response back to q2-native `ExecuteResult`
-    (`html_dependencies` from `TsHtmlDependency[]`, `includes` from
-    `TsPandocIncludes`, etc.).
+    `ctx`. Translation: `doc.ast.meta` (`ConfigValue`) → flat
+    `HashMap<String, TsMetadataValue>` per "ConfigValue → TsMetadataValue"
+    appendix; q2's `Format` → `TsFormatIdentifier` (identifier triple
+    only); both packed into a single `TsFormatInfo`. `SourceInfo` →
+    `Vec<TsSourceMapEntry>` per "Source-map flattening" below.
+    `HANDLED_LANGUAGES` constant → `handled_languages`. Send `Execute`,
+    recv `ExecuteResult`, translate the response back to q2-native
+    `ExecuteResult` (`html_dependencies` from `TsHtmlDependency[]`,
+    `includes` from `TsPandocIncludes`, etc.).
   - `intermediate_files(input_path)` → `ensure_launched`, send
     `IntermediateFiles`, recv result, translate `Vec<String>` → `Vec<PathBuf>`.
 
@@ -684,8 +657,21 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     - `file_extension_hints == Some(empty)` → return `false` (no load).
     - `file_extension_hints == Some(non-empty)` and ext not in list →
       return `false` (no load).
-    - Otherwise → `ensure_loaded`, send `ClaimsFile`, recv `ClaimsFileResult`.
-    Not cached (engines may inspect file content).
+    - Otherwise → check `claims_file_cache` keyed on the canonical
+      path; on hit, return cached. On miss: `ensure_loaded`, send
+      `ClaimsFile`, recv `ClaimsFileResult`, cache, return.
+
+    The cache is scoped to one `ProjectContext` lifetime — same
+    lifetime as the `Arc<TsEngineHost>` and the registry. A project
+    scan that consults N engines for M files would otherwise pay
+    N×M file reads (engines like Julia inspect content for
+    percent-script markers); the cache reduces that to N×M results
+    but ≤M file reads per engine. The cache assumes the file's
+    content does not change *during* the render — a reasonable
+    invariant since q2 reads inputs once at pipeline entry.
+    Engine-content-aware caching across renders is out of scope
+    (would require mtime/hash invalidation; the Phase-8 profile
+    cache does this for `DocumentProfile`, not for engine claims).
 
   **Hint validation at load time:** when `LoadEngine` returns
   `discovery.valid_extensions`, validate that any non-empty
@@ -710,6 +696,18 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
   (reading mutable state, side effects) will see stale cache hits. Document
   this as a contract in the engine extension API docs.
 
+  **Cache writes only on success.** When the engine throws during
+  `claimsLanguage` (subprocess sends `FromEngine::Error`), the Rust side
+  propagates `ExecutionError` to the caller without touching the cache.
+  Per Phase 2's "Error categories" item 4, discovery errors are
+  terminal — the render fails and the host is torn down — so no second
+  query ever happens against the same cache slot. The cache value type
+  stays `Option<i32>` (success states only: `None` for "no claim",
+  `Some(priority)` for a numeric priority); there is no need for a
+  `Result<_, _>` slot to encode "engine errored." Same rule applies
+  trivially to `claims_file_cache`: errors propagate, render fails, no
+  cache write.
+
   **File conversion (defined in Phase 3):**
   - `markdown_for_file(file, runtime)` → `ensure_launched`, send
     `MarkdownForFile`, recv `MarkdownForFileResult`. Translate the response's
@@ -717,27 +715,16 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     return `(text, source_info)`. (`runtime` is unused — the subprocess
     reads files via Deno.) Called only for non-QMD files claimed via
     `claims_file`.
-  - `partitioned_markdown(file, runtime, format)` → if
-    `discovery.has_partitioned_markdown` is true, `ensure_launched`, send
-    `PartitionedMarkdown` (translating `Format` → `TsFormatInfo`), recv
-    `PartitionedMarkdownResult`, translate `TsPartitionedMarkdown` →
-    `PartitionedMarkdown` (converting `TsMetadataValue` → `ConfigValue` for
-    `yaml`, `TsPandocAttr` → `Attr` with last-write-wins on duplicate keys).
-    Otherwise, fall through to the trait default (which uses
-    `partition_via_ast`). The engine doesn't have to override
-    `partitioned_markdown` to get correct behavior — the default works for
-    any QMD content.
 
   Note: `run()` is excluded from the protocol — it's fundamentally different
   (long-running interactive mode, not request/response). Deferred to a future
-  plan.
+  plan. `partitioned_markdown` is excluded too (see Phase 3 rationale and
+  the ipynb-filters research plan).
 
-- [ ] Wire into engine module (`engine/mod.rs`): add `ts_engine`, `ts_process`,
-    `ts_protocol`, and `partitioned` modules. The first three are gated behind
-    `#[cfg(not(target_arch = "wasm32"))]` (same gate as knitr/jupyter);
-    `partitioned` (the q2-native partition utility) is unconditional so all
-    engines can use the default impl. Re-export `TsEngine`, `TsEngineHost`,
-    and `PartitionedMarkdown` from `engine/mod.rs`.
+- [ ] Wire into engine module (`engine/mod.rs`): add `ts_engine`,
+    `ts_process`, and `ts_protocol` modules, all gated behind
+    `#[cfg(not(target_arch = "wasm32"))]` (same gate as knitr/jupyter).
+    Re-export `TsEngine` and `TsEngineHost` from `engine/mod.rs`.
 - [ ] The `Mutex` on the transport lives inside `TsEngineHost`, not in
     `TsEngine`. `Mutex` (not `RwLock`) is correct since every operation needs
     exclusive access (both reads and writes go through the same transport).
@@ -745,12 +732,40 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     request-response over a single channel. All TS engines serialize through
     the same transport Mutex. The `claims_language_cache` mutex is separate
     and uncontended in the common case.
-- [ ] Write test with a mock engine (echo engine — see Plan 1c Phase 3).
-    A stub Deno harness is sufficient for smoke-testing the Rust side in
-    isolation; the full harness is Plan 1b.
+- [ ] **Create test fixture
+    `crates/quarto-core/tests/fixtures/stub-engine-host.js`** — a
+    hand-written ~30-line Deno script that responds to canned protocol
+    messages. **Not** the bundled output of Plan 1b's `host.ts`; this is
+    a deliberately minimal stub that lets Plan 1a tests run against a
+    known-good counterparty without depending on Plan 1b's bundle quality
+    or instrumentation. Behavior:
+    - Reads JSON lines from stdin, parses, dispatches by `type`.
+    - `loadEngine` → respond with `{ type: "loaded", discovery: { name: "stub", validExtensions: [] } }`.
+    - `launchEngine` → respond with `{ type: "launched", instance: { canFreeze: false, generatesFigures: false } }`. Optionally write a counter to stderr so the race test can grep for invocations.
+    - `claimsLanguage` → respond with `{ type: "claimsLanguageResult", result: msg.language === "stub" ? 1 : null }`.
+    - `claimsFile` → respond with `{ type: "claimsFileResult", result: false }`.
+    - `execute` → respond with a canned `executeResult` echoing `options.input` markdown unchanged.
+    - `intermediateFiles` → respond with `{ type: "intermediateFilesResult", result: undefined }`.
+    - `shutdown` → exit 0.
+    - Anything else → respond with `error`.
+    Plan 1a's tests below all use this fixture, not the embedded bundle.
+- [ ] Write test with the stub fixture: spawn a `TsEngineHost` against
+    `tests/fixtures/stub-engine-host.js` (overriding the embedded bundle
+    via a test-only constructor `TsEngineHost::with_script_path`); send
+    a `LoadEngine` followed by a `ClaimsLanguage`; verify the responses
+    round-trip cleanly. The full end-to-end test that exercises the real
+    Plan 1b bundle lives in Plan 1c (echo engine).
 - [ ] Write test for the state machine: a TsEngine that has been loaded but
     not launched can answer discovery; calling execute triggers launch
     exactly once.
+- [ ] Write test for race-free init via harness idempotency: two threads
+    concurrently call `ensure_launched()` on the same `TsEngine`,
+    synchronized to start at the same instant via `std::sync::Barrier`.
+    Use a variant of `tests/fixtures/stub-engine-host.js` that writes a
+    line to stderr each time it dispatches `launchEngine`; the test
+    captures the subprocess's stderr and asserts exactly one such line
+    appears. This protects the Plan-1b-side idempotency contract that
+    lets the Rust side use naive `OnceLock<...>`.
 
 ## Design Notes
 
@@ -772,9 +787,12 @@ correct engine within the subprocess. The harness maintains a
 `Map<string, { discovery, instance? }>` internally — `instance` is undefined
 until `LaunchEngine` runs for that engine.
 
-The lifecycle is managed by `TsEngineHost` (owned by the `EngineRegistry`
-in `StageContext`). Individual `TsEngine` structs hold `Arc<TsEngineHost>`
-and their engine name.
+The lifecycle is managed by `TsEngineHost`. The host's `Arc` clones live
+inside the `EngineRegistry`'s `TsEngine` instances. The registry itself
+is owned by `ProjectContext` as `Arc<EngineRegistry>` — built at extension
+discovery time and threaded through `RenderContext`/`StageContext` into
+every per-file pipeline (Pass 1 and Pass 2). Individual `TsEngine`
+structs hold the `Arc<TsEngineHost>` clone plus their engine name.
 
 ### Known: shared subprocess blast radius
 
@@ -842,7 +860,17 @@ message.** No silent recovery, no engine removal from the registry on failure.
    for this engine but not for the subprocess. Other engines (loaded or
    launched) in the subprocess are unaffected.
 4. **Discovery errors** — `claimsLanguage`/`claimsFile` throw inside the engine.
-   Subprocess sends `Error` response. Propagate as `ExecutionError`. Render fails.
+   Subprocess sends `Error` response. Propagate as `ExecutionError`. Render
+   fails. **Scoped to engines q2 actually consulted:** the static-hint
+   pre-filter (Phase 4) skips engines whose declared `language_hints` /
+   `file_extension_hints` exclude the input, so no `LoadEngine` /
+   `ClaimsLanguage` / `ClaimsFile` is ever sent for those engines. Crashes
+   that would have happened during such a never-issued query don't
+   manifest — the engine module is never loaded, so its module-level
+   side effects never run. This is the intended behavior: an extension
+   that's irrelevant to the document under render shouldn't be able to
+   break the render via its own module-load errors. A failure surfaces
+   only when q2 has reason to consult the engine.
 5. **Execution failure** — `Error` response during execution. Forward the message
    and optional stack trace. Matches Quarto 1 behavior.
 6. **Process crash** — EOF on stdout, child process exited unexpectedly. No
@@ -880,18 +908,39 @@ facing rules.
 
 ### Bundle embedding
 
-The harness bundle (produced by Plan 1b) is embedded in the q2 binary via
+The harness bundle is embedded in the q2 binary via
 `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
 in `ts_process.rs`, gated behind `#[cfg(not(target_arch = "wasm32"))]`.
 The path uses four `..`s because `include_str!` resolves relative to the
 source file at `crates/quarto-core/src/engine/ts_process.rs`; four levels
 up reaches the repo root, where `ts-packages/` lives.
 
-At runtime, the embedded string is written to a temp file and executed
-with `deno run --allow-all <tempfile>`. The bundle is expected to be
-200–500 KB depending on `@quarto/api/jupyter` complexity (see Plan 1b's
-"Bundle size note" for details and possible future mitigations such as a
-cargo feature gate).
+**Plan 1a ships a placeholder bundle file** — the path
+`ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js` must exist
+for `include_str!` to compile. Plan 1a creates this file with a single
+line of placeholder content:
+
+```javascript
+console.error("@quarto/engine-host-deno bundle is a placeholder. Run 'npm run build' in ts-packages/quarto-engine-host-deno to produce the real bundle (Plan 1b).");
+Deno.exit(1);
+```
+
+The file goes in git so checkouts compile cleanly. Plan 1b replaces the
+content with the real esbuild output. The file path is permanent across
+both plans; only the bytes change.
+
+This separation lets Plan 1a land standalone — the Rust code compiles
+and Plan 1a's tests run against a hand-written stub harness fixture
+(see Phase 4 testing items), not the embedded placeholder. Production
+use of TS engine extensions requires Plan 1b's bundle to have replaced
+the placeholder; until then, any attempt to actually launch a TS engine
+fails immediately with the placeholder's error message — clear, actionable.
+
+At runtime (with the real bundle), the embedded string is written to a
+temp file and executed with `deno run --allow-all <tempfile>`. The real
+bundle is expected to be 200–500 KB depending on `@quarto/api/jupyter`
+complexity (see Plan 1b's "Bundle size note" for details and possible
+future mitigations such as a cargo feature gate).
 
 ## Success Criteria
 
@@ -899,11 +948,11 @@ cargo feature gate).
 - [ ] Two-step lazy lifecycle: `LoadEngine` runs without `LaunchEngine`;
   discovery methods don't trigger launch
 - [ ] `TsEngine` implements `ExecutionEngine` (discovery, file conversion,
-  execute, partitioned_markdown, intermediate_files) using only q2-native
-  types on the trait surface; protocol types stay inside `ts_engine.rs`
+  execute, intermediate_files) using only q2-native types on the trait
+  surface; protocol types stay inside `ts_engine.rs`
 - [ ] Built-in engines (knitr, jupyter) implement `claims_language` and
-  `claims_file`; default `partitioned_markdown` works for QMD content via
-  `partition_via_ast`
+  `claims_file` per Phase 3; no `partitioned_markdown` method exists on
+  the trait or in the protocol
 - [ ] `ExecuteResult.html_dependencies: Vec<HtmlDependency>` is populated
   by `TsEngine::execute` from the harness-resolved deps and consumed by
   `EngineExecutionStage` via the existing `store_html_dependencies` helper
@@ -939,9 +988,10 @@ and are constructed/consumed only inside `ts_engine.rs` and
 struct LoadEngineResult {
     name: String,
     valid_extensions: Vec<String>,
-    has_partitioned_markdown: bool,  // engine implements partitionedMarkdown()
     // Note: target() is harness-internal — the harness detects it by
     // checking the loaded engine module directly, no flag needed.
+    // partitionedMarkdown() is not in the protocol — q2's
+    // DocumentProfile checkpoint replaces its callers; see grand plan.
 }
 
 // Response to LaunchEngine — instance metadata available after launch().
@@ -968,6 +1018,14 @@ struct EngineHostContext {
     // System info for QuartoAPI
     is_interactive_session: bool,
     running_in_ci: bool,
+    // Sourced from `env!("CARGO_PKG_VERSION")` evaluated in the
+    // `quarto` crate (the main CLI binary). Threaded into the engine
+    // module construction site as a `&'static str` and converted to
+    // `String` when populating EngineHostContext. Today the workspace
+    // version is "0.1.0"; bumping the workspace's
+    // `[workspace.package].version` automatically updates this field.
+    // No env var or build-time override — single source of truth is
+    // the Cargo manifest.
     quarto_version: String,
 }
 
@@ -998,19 +1056,26 @@ struct TsPandocAttr {
 
 // === Format info ===
 //
-// Uses categorized HashMaps rather than per-field structs. q2 extracts
-// the merged ConfigValue (q2's `Format`) into sections using Quarto 1's
-// key lists (kExecuteDefaultsKeys, kRenderDefaultsKeys, kPandocDefaultsKeys)
-// inside `TsEngine`. This matches Quarto 1's nested `Format` shape so the
-// harness mapping is trivial, doesn't require per-field extraction in Rust,
-// and automatically forwards any config key — if a future engine reads an
-// obscure field like `execute.plotly-connected`, it just works.
+// q2 sends the merged metadata (`doc.ast.meta` after MetadataMergeStage)
+// as a single flat map plus the identifier triple. The harness partitions
+// the map into Q1's nested `Format` shape (`format.execute`, `format.render`,
+// `format.pandoc`, `format.metadata`) using Q1's canonical key lists
+// (`kExecuteDefaultsKeys`, `kRenderDefaultsKeys`, `kPandocDefaultsKeys`,
+// `kIdentifierDefaultsKeys`) imported from `@quarto/api`. Why move the
+// partition to the harness: the lists ARE Q1 — keeping them on the side
+// that already speaks Q1's vocabulary means automatic key-set updates
+// when we sync `@quarto/api` from Q1, no Rust-side translation table to
+// maintain. q2's `Format` (`crates/quarto-core/src/format.rs`) has only
+// the identifier triple; the merged map is the source of truth for
+// every config key engines actually read. See Plan 1b for the
+// harness-side partition spec.
 struct TsFormatInfo {
     identifier: TsFormatIdentifier,
-    execute: HashMap<String, TsMetadataValue>,   // execute.* keys
-    render: HashMap<String, TsMetadataValue>,    // render.* keys
-    pandoc: HashMap<String, TsMetadataValue>,    // pandoc.* keys
-    metadata: HashMap<String, TsMetadataValue>,  // everything else
+    /// Merged document metadata, JSON-shaped. Sourced from
+    /// `doc.ast.meta` (`ConfigValue`) after `MetadataMergeStage`.
+    /// Conversion rules: see "ConfigValue → TsMetadataValue" appendix
+    /// section.
+    metadata: HashMap<String, TsMetadataValue>,
 }
 
 struct TsFormatIdentifier {
@@ -1037,15 +1102,36 @@ enum TsMetadataValue {
 // - Deno→Rust: TsMappedStringWithMap.source_map (maps markdownForFile
 //   output back to the original non-QMD file)
 //
-// Flattening is done on the Rust side for Rust→Deno:
-// - SourceInfo::Original → resolve FileId to path via SourceContext
-// - SourceInfo::Substring → walk parent chain to Original
-// - SourceInfo::FilterProvenance → emit with empty file string (sentinel)
-// - SourceInfo::Concat (nested) → flatten recursively
+// Flattening rule (Rust→Deno, see "Source-map flattening" below):
+// - Walk the SourceInfo::Concat's `pieces` (a Vec<SourcePiece> already
+//   sorted by `offset_in_concat`); emit one entry per piece. Each
+//   piece's `source_info` is recursively flattened to its leaf
+//   Original/Substring (resolving the parent chain to a (file_id,
+//   offset) pair) before emission.
+// - SourceInfo::Original → resolve FileId to path via SourceContext;
+//   one entry.
+// - SourceInfo::Substring → walk parent chain to Original; one entry
+//   with the accumulated offset.
+// - SourceInfo::FilterProvenance → emit one entry with empty file
+//   string (sentinel: "unmappable").
+// - SourceInfo::Concat (nested) → flatten recursively, in piece
+//   order.
 //
-// On the Deno side for Deno→Rust (markdownForFile):
-// - Walk the MappedString output, call .map() to find contiguous ranges
-//   mapping to the same file with sequential offsets, emit entries
+// **No coalescing.** Adjacent entries that happen to be contiguous in
+// both output offset and source offset are NOT merged. The `pieces`
+// structure already reflects the meaningful provenance boundaries
+// (each piece is a single contiguous source range from one file);
+// merging across pieces would lose information that q2's source-map
+// system deliberately preserves. Plan 1b's harness side follows the
+// same rule symmetrically (one entry per MappedString piece, no
+// coalescing).
+//
+// **Symmetric rule on the Deno side (markdownForFile result):**
+// walk the MappedString's piece structure, emit one TsSourceMapEntry
+// per piece with the same (start, length, file, file_offset)
+// semantics. The Rust side rebuilds a SourceInfo::Concat from the
+// entries by reversing this transform; see TsEngine's
+// markdown_for_file impl in Phase 4.
 //
 // The `file` field is a path string (not numeric ID) — IDs are resolved
 // on the Rust side since the Deno process doesn't have SourceContext.
@@ -1056,28 +1142,16 @@ struct TsSourceMapEntry {
     file_offset: usize,    // byte offset in the original file
 }
 
-// === Partitioned markdown ===
-
-// Returned from partitionedMarkdown() — file split into parts.
-// q2-side `TsEngine` translates this to the q2-native `PartitionedMarkdown`
-// (in `crates/quarto-core/src/engine/partitioned.rs`):
-//   yaml:           HashMap<String, TsMetadataValue>  →  ConfigValue
-//   heading_attr:   TsPandocAttr                      →  Attr
-struct TsPartitionedMarkdown {
-    yaml: Option<HashMap<String, TsMetadataValue>>,
-    heading_text: Option<String>,
-    heading_attr: Option<TsPandocAttr>,
-    contains_refs: bool,
-    markdown: String,
-    src_markdown_no_yaml: String,
-}
-
 // === Execute options (Rust → Deno) ===
 
 struct TsExecuteOptions {
     input: String,                    // QMD text (serialized from AST)
     source_path: String,             // original file path
-    metadata: HashMap<String, TsMetadataValue>,  // pre-extracted from AST by q2
+    // Merged metadata + format identifier. The metadata map is the
+    // single source of truth for every config key the engine reads;
+    // the harness partitions it into Q1's nested `Format` shape using
+    // Q1's canonical key lists. There is no separate `metadata` field
+    // on TsExecuteOptions — `format.metadata` IS the document metadata.
     format: TsFormatInfo,
     temp_dir: String,
     cwd: String,
@@ -1131,30 +1205,97 @@ typed so that (a) unit tests can construct values without raw JSON strings,
 (b) the Rust compiler catches field mismatches, and (c) the Deno-side
 `types.ts` has a clear schema to match against.
 
-`TsFormatInfo` uses categorized `HashMap<String, TsMetadataValue>` sections
-(execute, render, pandoc, metadata) rather than per-field structs. This matches
-Quarto 1's nested `Format` shape, automatically forwards any config key, and
-avoids maintaining a Rust struct with 100+ optional fields. q2 extracts keys
-from the merged `ConfigValue` metadata into the correct section using Quarto 1's
-key classification lists. The `TsMetadataValue` enum covers all JSON value
-types so nothing is lost, but it's still a proper Rust type rather than raw
-`serde_json::Value`.
+`TsFormatInfo` is `{ identifier, metadata: HashMap<String, TsMetadataValue> }` —
+a single flat metadata map plus the identifier triple. The harness
+partitions `metadata` into Q1's nested `Format` shape (execute, render,
+pandoc, metadata sub-buckets) using Q1's canonical key lists imported
+from `@quarto/api`. Why this side: the lists ARE Q1, and keeping them
+on the side that already speaks Q1's vocabulary means automatic key-set
+updates when we sync `@quarto/api`. q2's `Format` (in
+`crates/quarto-core/src/format.rs`) carries only the identifier triple;
+the merged `doc.ast.meta` is the source of truth for every config key
+engines actually read, so flattening the merged map directly (no Rust-side
+key classification) is the simplest correct shape. The `TsMetadataValue`
+enum covers all JSON value types so nothing is lost; richer
+`ConfigValue` variants (`Path`, `Glob`, `Expr`, `PandocInlines/Blocks`)
+are converted at the boundary per the appendix table.
 
 **Type mapping at the boundary** (all done in `TsEngine`):
 - `TsPandocIncludes` ↔ q2's `PandocIncludes` (field rename)
-- `TsMetadataValue` ↔ `ConfigValue`
+- `TsMetadataValue` ↔ `ConfigValue` (see "ConfigValue → TsMetadataValue" below)
 - `TsFormatInfo` ← q2's `Format`
 - `TsPandocAttr` ↔ `quarto_pandoc_types::Attr` (Vec→LinkedHashMap)
 - `TsHtmlDependency` ↔ q2's `HtmlDependency` (Vec<String>→Vec<PathBuf>)
-- `TsPartitionedMarkdown` → q2's `PartitionedMarkdown`
 - `TsSourceMapEntry[]` ↔ `SourceInfo::Concat`
 
-**Q1 lifecycle types intentionally NOT included:** `TsExecutionTarget`,
-`TsRenderOptions`, `TsRenderResultFile`, `TsPostProcessOptions`,
-`TsDependenciesOptions`, `TsDependenciesResult`, `TsPandocFlags`,
-`TsWidgetDependency`, `TsWidgetScript`, `TsFormatPandoc`. Their corresponding
-Q1 lifecycle methods (`filterFormat`, `executeTargetSkipped`, `postprocess`,
-`canKeepSource`, `postRender`) and the deferred `dependencies` flow are
-either harness-internal (dependencies — collapsed into Execute) or have no
-q2 caller and are deferred. When q2 grows callers, the missing types will
-appear here — alongside their q2-native counterparts on the trait.
+### ConfigValue → TsMetadataValue
+
+q2's `ConfigValue` is richer than `TsMetadataValue`: in addition to
+JSON-shaped scalars/arrays/maps, it can carry `PandocInlines` /
+`PandocBlocks` (parsed Pandoc AST) and deferred-tag variants
+(`Path` for `!path`, `Glob` for `!glob`, `Expr` for `!expr`).
+`TsMetadataValue` is JSON-shaped: `String | Bool | Number(f64) |
+Array | Map | Null`.
+
+An audit of every `options.format.{execute,render,pandoc,metadata,
+identifier}.*` access in Q1's four engines (markdown, knitr, jupyter,
+julia — OJS is not an `ExecutionEngine` and is excluded) confirmed that
+**no engine reads a rich Pandoc value or a deferred-tag value at the
+engine boundary**. The Q1 type system (`FormatExecute`, `FormatRender`,
+`FormatPandoc`, `FormatIdentifier` — all typed records of scalars,
+scalar-arrays, and scalar-maps) backs this up: there is nowhere a rich
+value could legitimately live in the format-config payload. Knitr's
+implementation reinforces this — it passes the entire `format` through
+JSON serialization to its R subprocess, which would already drop
+non-JSON-shaped values if Q1 ever produced them.
+
+Conversion rules (applied in `TsEngine` when constructing
+`TsExecuteOptions`):
+
+| `ConfigValueKind` | `TsMetadataValue` |
+|---|---|
+| `Scalar(Yaml::String(s))` | `String(s)` |
+| `Scalar(Yaml::Integer(i))` | `Number(i as f64)` |
+| `Scalar(Yaml::Real(s))` | `Number(s.parse::<f64>())` (matches Q1's JSON behavior; falls back to `String(s)` if unparseable) |
+| `Scalar(Yaml::Boolean(b))` | `Bool(b)` |
+| `Scalar(Yaml::Null)` / `Scalar(Yaml::BadValue)` / `Scalar(Yaml::Alias(_))` | `Null` |
+| `Scalar(Yaml::Array)` / `Scalar(Yaml::Hash)` | recurse |
+| `Array(items)` | `Array(items.map(...))` |
+| `Map(entries)` | `Map(entries.map(...))` |
+| `Path(s)` | resolved to absolute `String(_)` at metadata-merge time. q2 already does this for project paths via `adjust_paths_to_document_dir`; if any unresolved `Path` reaches `TsEngine`, fall back to `String(s)` (the only Q1 engine consumer of path-shaped config keys is Jupyter's `kIpynbFilters`, which resolves them itself relative to the document directory). |
+| `Glob(s)` | expand to `Array(Vec<String>)` at metadata-merge time. If unexpanded, fall back to `String(s)` and document the limitation. No Q1 engine reads a glob from `format.execute/render/pandoc` today. |
+| `Expr(s)` | evaluate at metadata-merge time, or `String(s)` if not resolvable. No Q1 engine reads an `Expr` from format config today. |
+| `PandocInlines(_)` / `PandocBlocks(_)` | should not appear in execute/render/pandoc/identifier sections at the engine boundary. Defensive policy: stringify via Pandoc-stringify (matching `pandocStringify` semantics) and emit `String(text)`, plus a `DiagnosticMessage::warning` in dev builds to flag the unexpected shape. |
+
+**Why JSON-shaped is sufficient:** the audit established that Q1 engines
+read scalars, scalar-arrays, and scalar-maps only. The richer
+`ConfigValue` variants exist in q2 to support metadata interpretation
+inside the q2 pipeline (e.g., `title:` parsed as inlines for sidebars and
+templates), not for engine consumption. q2's existing metadata-merge
+pipeline resolves `!path`/`!glob`/`!expr` for the keys engines actually
+read. The defensive policy on `PandocInlines/Blocks` covers the
+hypothetical case where a future filter or extension injects rich content
+into a format-config key — q2 won't crash, and the diagnostic surfaces
+the misuse.
+
+**One subtlety: `kIpynbFilters` (Jupyter only).** This key reads as
+`string[]` in Jupyter's `execute()` (line 502 of `jupyter.ts`), and each
+string is treated as a filter-script path. Q1 resolves them at
+filter-execution time (`join(dirname(file), script)`). q2 can pass
+either resolved absolute paths or raw relative strings — Q1's
+implementation handles both via `isAbsolute(script) ? script :
+basename(script)` (`jupyter-filters.ts:74`). If q2's metadata-merge
+already resolves `!path` here, the engine still works. No q2 protocol
+constraint either way.
+
+**Q1 lifecycle types intentionally NOT included:** `TsPartitionedMarkdown`,
+`TsExecutionTarget`, `TsRenderOptions`, `TsRenderResultFile`,
+`TsPostProcessOptions`, `TsDependenciesOptions`, `TsDependenciesResult`,
+`TsPandocFlags`, `TsWidgetDependency`, `TsWidgetScript`, `TsFormatPandoc`.
+Their corresponding Q1 lifecycle methods are either harness-internal
+(`dependencies` — collapsed into Execute), subsumed by q2 architecture
+(`partitionedMarkdown` — replaced by `DocumentProfile` and
+`markdown_for_file`), or have no q2 caller and are deferred
+(`filterFormat`, `executeTargetSkipped`, `postprocess`, `canKeepSource`,
+`postRender`). When q2 grows callers, the missing types will appear here
+— alongside their q2-native counterparts on the trait.

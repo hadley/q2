@@ -12,6 +12,54 @@ Implement TypeScript engine extensions in q2 using a **Deno subprocess** archite
 
 ## Architecture
 
+### Project-render integration (post-merge with `main`)
+
+Since these plans were drafted, the **website-project epic** has landed on
+`main`. q2 now drives multi-document projects through a two-pass
+orchestrator (`crates/quarto-core/src/project/orchestrator.rs`):
+
+- **Pass 1** advances every file to a fixed `DocumentProfile` checkpoint
+  (post-`MetadataMergeStage`, post-`IncludeExpansionStage`,
+  pre-mutation). Pass 1 collects `Vec<DocumentProfile>` into a
+  `ProjectIndex` shared across the rest of the render.
+- **Pass 2** runs the full per-file render with `ProjectIndex` available
+  via `StageContext.project_index: Option<Arc<ProjectIndex>>`.
+
+Single-document renders go through the same orchestrator with
+`DefaultProjectType` — there is one code path.
+
+The TS-engine extension lifecycle integrates as follows:
+
+- **`Arc<EngineRegistry>`** is built once at `ProjectContext`
+  construction time (the natural pairing for "extensions discovery →
+  registry"), threaded into `RenderContext` and onto each per-file
+  `StageContext`. `EngineExecutionStage` becomes stateless and reads
+  `ctx.registry`. Plan 1c specifies the migration; placement is
+  `ProjectContext`, not per-file `StageContext::new()`.
+- **`Arc<TsEngineHost>`** is similarly project-scoped: one host spans
+  Pass 1 + Pass 2 + every per-file render. Spawned lazily on first
+  need. `EngineClaimsFileStage` (Plan 1c) may trigger spawn during
+  Pass 1 if a TS engine claims a non-QMD file via `claims_file`. For
+  the common case where Pass 1 only reads QMD frontmatter, the
+  subprocess does not start until Pass 2's first execute.
+- **`DocumentProfile` subsumes Q1's `partitionedMarkdown` use cases.**
+  Project indexing, listings, sidebar generation, link rewriting,
+  format-resolution YAML harvest — all read `DocumentProfile`, not
+  engine-side partition output. This is why `partitionedMarkdown` is
+  not in the protocol.
+- **HTML dependencies emitted by engines flow through `store_html_dependencies`**,
+  which on `main` already tags engine deps with `ArtifactScope::Project`.
+  Website renders dedupe to `_site/site_libs/...` automatically; single-doc
+  renders treat the scope as a per-page directory with byte-identical
+  pre-Phase-5 behavior.
+
+References: `crates/quarto-core/src/document_profile.rs`,
+`crates/quarto-core/src/project/index.rs`,
+`crates/quarto-core/src/project/orchestrator.rs`,
+`crates/quarto-core/src/dependency.rs`,
+`claude-notes/designs/document-profile-contract.md`,
+`claude-notes/plans/2026-04-23-website-project-epic.md`.
+
 ### Shared subprocess lifecycle (one Deno process per project render)
 
 All TS engine extensions share one Deno subprocess. Engine lifecycle in the
@@ -112,7 +160,6 @@ All messages are JSON objects, one per line on stdin/stdout. Each has a `type` f
 
 // Instance methods (require launchEngine)
 { type: "markdownForFile", engine: string, file: string }
-{ type: "partitionedMarkdown", engine: string, file: string, format?: TsFormatInfo }
 { type: "execute", engine: string, options: TsExecuteOptions }
 { type: "intermediateFiles", engine: string, input: string }
 
@@ -123,7 +170,7 @@ All messages are JSON objects, one per line on stdin/stdout. Each has a `type` f
 **Deno → Rust (stdout):**
 ```typescript
 // Lifecycle responses
-{ type: "loaded",   discovery: { name, validExtensions, hasPartitionedMarkdown } }
+{ type: "loaded",   discovery: { name, validExtensions } }
 { type: "launched", instance:  { canFreeze, generatesFigures } }
 
 // Discovery responses
@@ -132,7 +179,6 @@ All messages are JSON objects, one per line on stdin/stdout. Each has a `type` f
 
 // Instance method responses
 { type: "markdownForFileResult", result: { value: string, fileName?: string, sourceMap: TsSourceMapEntry[] } }
-{ type: "partitionedMarkdownResult", result: TsPartitionedMarkdown }
 { type: "executeResult", result: TsExecuteResult }       // includes resolved htmlDependencies
 { type: "intermediateFilesResult", result: string[] | undefined }
 
@@ -156,6 +202,15 @@ trait method nor a protocol message is added now):
 - `filterFormat`, `executeTargetSkipped`, `postprocess`, `canKeepSource`,
   `postRender`. When added, they'll appear at both layers (trait method +
   protocol message) using q2-native types.
+- `partitionedMarkdown`. Q1 used this to expose filter-aware notebook
+  metadata to project-indexing and format-resolution callers. q2 has no
+  caller for it: `DocumentProfile` (post-merge, pre-mutation pipeline
+  checkpoint) carries the title / heading / draft data Q1 read via
+  `partitionedMarkdown`, and Q1's pre-execute filter-YAML harvest is
+  collapsed into the natural `MetadataMergeStage` cascade once filters
+  run inside `markdown_for_file`. See
+  `claude-notes/plans/2026-04-23-ipynb-filters-and-engine-partitioning.md`
+  for the q2 ipynb-filter design.
 
 **Not in protocol:**
 - `run()` — interactive mode, deferred to future plan
@@ -214,8 +269,10 @@ NOT included — the Julia engine doesn't populate it.
 **Note on TsExecuteOptions:** q2 provides pre-extracted `metadata` (from the
 AST) and a `source_map` (byte-range entries from Plan 0's SourceInfo) in the
 execute options. The engine-host harness uses these to construct the
-`ExecutionTarget` and `MappedString` the engine expects — the engine never
-calls `target()` or `partitionedMarkdown()`. See Plan 1a for details.
+`ExecutionTarget` and `MappedString` the engine expects. The engine never
+calls `target()` (harness-internal). `partitionedMarkdown()` is not invoked
+either — q2's `DocumentProfile` checkpoint covers Q1's project-indexing
+and format-resolution use cases for that method. See Plan 1a for details.
 
 **Logs (stderr):** Engine extensions write logs to stderr. The `quarto.console.*` methods write to stderr with level prefixes so q2 can parse and display them. The harness captures the original `Deno.stdout` reference for protocol writes at startup; it does **not** override `console.*` or reassign `Deno.stdout`. Stdout protection is by contract: engines must not write to stdout (no `console.log`/`console.info`, no `Deno.stdout.writeSync`). Violations are detected on the Rust side as malformed protocol output and terminate the subprocess with an actionable error. See Plans 1a and 1b for the full contract.
 
@@ -436,7 +493,13 @@ subprocess management, `ExecutionEngine` trait extensions, `TsEngine` struct.
 esbuild bundle, `host.ts` main loop, `deno-host.ts` PlatformHost impl,
 `mapped-source.ts` MappedString rehydration, `quarto-api.ts` stub,
 `engine-loader.ts`. Gated only on Plan 1a Phase 1 (the frozen JSON schema);
-otherwise runs in parallel with 1a Phases 2-4.
+otherwise runs in parallel with 1a Phases 2-4. **Plan 1a ships a placeholder
+`dist/engine-host-deno.js` so its `include_str!` compiles independently of
+Plan 1b — see Plan 1a's "Bundle embedding" section.** Plan 1a's tests
+exercise the protocol via a hand-written stub fixture
+(`tests/fixtures/stub-engine-host.js`), not the embedded placeholder.
+Plan 1b replaces the placeholder file's contents with the real esbuild
+output at the end of its work.
 
 **Plan 1c** wires 1a + 1b into the extension system: `_extension.yml`
 engine parsing, `deno bundle` build step, registry migration to
