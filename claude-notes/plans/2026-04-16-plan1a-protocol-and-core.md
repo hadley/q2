@@ -249,10 +249,14 @@ Define the message types used between Rust and Deno. Both sides need matching de
       q2 stores variants/modifiers verbatim (verified at
       `crates/quarto-core/src/format.rs:201, 217`).
     - `display-name` ← `Format.display_name`.
-    - `Format.extension_name` is **not** forwarded — Q1's
-      `extension-name` has no engine consumer (only UI/link code
-      reads it: `format-html-links.ts`, `manuscript.ts`). See the
-      `TsFormatIdentifier` appendix block for the rationale.
+    - `extension-name` ← `Format.extension_name` (`Option<String>`,
+      omitted on the wire when `None`; matches Q1's
+      `extension-name?: string` shape). No current engine reads it
+      from `format.identifier` (Q1's only readers are UI/link code:
+      `format-html-links.ts`, `manuscript.ts`), but forwarding it is
+      effectively zero cost and avoids a protocol break the moment
+      a future engine, harness helper, or `@quarto/api` utility
+      ports a Q1 reader.
     - **Custom-format gotcha.** `Format.identifier::Custom(u32).as_str()`
       currently returns the literal `"custom"` (`format.rs:44-58`),
       losing the discriminant. `TsEngine::execute` MUST assert
@@ -1372,8 +1376,11 @@ struct TsPandocAttr {
 // on the side that already speaks Q1's vocabulary means automatic key-set
 // updates when we sync from Q1, no Rust-side translation table to
 // maintain. q2's `Format` (`crates/quarto-core/src/format.rs:131`)
-// carries the identifier triple plus q2-internal fields (`extension_name`,
-// `output_extension`, `native_pipeline`) that don't cross the protocol;
+// carries the identifier quad (`base-format`/`target-format`/`display-name`
+// from the enum + `target_format` + `display_name` fields, plus the
+// `extension_name` field forwarded as `extension-name`) plus q2-internal
+// fields (`output_extension`, `native_pipeline`) that don't cross the
+// protocol;
 // the merged map is the source of truth for every config key engines
 // actually read. See Plan 1b for the harness-side partition spec.
 struct TsFormatInfo {
@@ -1388,13 +1395,13 @@ struct TsFormatInfo {
 // Q1's `FormatIdentifier` (in `@quarto/types`,
 // `~/src/quarto-cli/packages/quarto-types/src/format.ts:10-21`) has FOUR
 // optional kebab-case keys: `base-format`, `target-format`, `display-name`,
-// `extension-name`. Plan 1a rides only three because no current engine
-// reads `extension-name` from `format.identifier` (the "is this an extension
-// format?" decision happens upstream of the engine boundary in q2's pipeline,
-// in `MetadataMergeStage` and format-detection helpers). If a future engine
-// needs `extension-name`, q2's native `Format.extension_name` is the source
-// — the harness can synthesize the field from `EngineHostContext` or a future
-// protocol field without breaking existing engines.
+// `extension-name`. Plan 1a forwards all four to match Q1's shape exactly.
+// `extension-name` has no current engine consumer in Q1's tree (it's read
+// by UI/link code: `format-html-links.ts`, `manuscript.ts`), but
+// forwarding it is effectively zero cost (one optional field, omitted
+// from the wire when None) and avoids a protocol break the moment a
+// future engine, harness helper, or `@quarto/api` utility ports a Q1
+// reader. q2's `Format.extension_name: Option<String>` is the source.
 //
 // Field naming on the wire matches Q1's kebab-case so the harness can pass
 // `msg.format.identifier` straight through to `format.identifier` without
@@ -1407,6 +1414,8 @@ struct TsFormatIdentifier {
     target_format: String,
     #[serde(rename = "display-name")]
     display_name: String,
+    #[serde(rename = "extension-name", skip_serializing_if = "Option::is_none")]
+    extension_name: Option<String>,
 }
 
 #[serde(untagged)]
@@ -1616,8 +1625,11 @@ the wrong path). Why this side: the lists ARE Q1, and keeping them on
 the side that already speaks Q1's vocabulary means automatic key-set
 updates when we sync from Q1.
 q2's `Format` (in `crates/quarto-core/src/format.rs:131`) carries the
-identifier triple plus q2-internal fields (`extension_name`,
-`output_extension`, `native_pipeline`) that don't cross the protocol;
+four identifier fields forwarded to the protocol (`base-format` from
+`Format.identifier.as_str()`, `target-format` from `Format.target_format`,
+`display-name` from `Format.display_name`, `extension-name` from
+`Format.extension_name`) plus q2-internal fields (`output_extension`,
+`native_pipeline`) that don't cross the protocol;
 the merged `doc.ast.meta` is the source of truth for every config key
 engines actually read, so flattening the merged map directly (no Rust-side
 key classification) is the simplest correct shape. The `TsMetadataValue`
