@@ -160,7 +160,7 @@ Define the message types used between Rust and Deno. Both sides need matching de
   | `target(file, quiet, md)` | **Harness-internal** | Not a protocol message or Rust trait method. The harness checks if the TS engine implements `target()`, calls it if so, uses the result (including opaque `data` cookie) to build `ExecutionTarget` for `execute()`. All Deno-side — q2 never sees target() results. If engine doesn't implement it, harness constructs from `TsExecuteOptions` fields. |
   | `partitionedMarkdown(file, fmt)` | **Deferred** | Not a q2 protocol message and not on the q2 trait. Q1 has 8 caller sites for `partitionedMarkdown`, but only **two pass a real `format`** to invoke the filter-aware path — `project/project-index.ts:102` (project indexing) and `command/render/render-contexts.ts:632` (pre-execute filter-YAML harvest). Those are subsumed by q2's `DocumentProfile` checkpoint and the natural `MetadataMergeStage` cascade; ipynb-filter support folds into `markdown_for_file`. The remaining 6 callers (inspect, project-config, book-config, serve, project, render-shared) consume markdown/yaml without filter awareness, and q2's AST + meta from earlier stages are equivalent or superior to those partitions. See [ipynb-filters research plan](2026-04-23-ipynb-filters-and-engine-partitioning.md) for the rationale and trade-offs. |
   | `execute(options)` | `Execute` → `ExecuteResult` | Core execution. Harness folds `dependencies()` into this round-trip — see the dependencies translation note below. |
-  | `dependencies(options)` | **Harness-internal** | Q1's deferred `engineDependencies` → `PandocIncludes` resolution. The harness calls `engine.dependencies(...)` itself when an execute response includes `engineDependencies`, and merges the resolved files into `executeResult.htmlDependencies`. Not a protocol message; q2 receives the resolved q2-shaped form. **Failure semantics:** if `engine.dependencies(...)` throws after a successful `execute(...)`, the harness reports the failure as a hard error via `FromEngine::Error` (not a partial `executeResult`). q2 surfaces it as `ExecutionError::ExecutionFailed` and the render fails. This matches Q1's behavior — Q1 bubbles `dependencies()` errors up the same way. No partial-result shape is defined. |
+  | `dependencies(options)` | **Harness-internal** | Q1's deferred `engineDependencies` → `PandocIncludes` resolution. The harness calls `engine.dependencies(...)` itself when an execute response includes `engineDependencies`, and merges the returned `DependenciesResult.includes` into `executeResult.includes` (the `PandocIncludes` channel — `inHeader`/`beforeBody`/`afterBody` file paths). For Q1-shaped engines, `executeResult.htmlDependencies` is left empty; structured deps via `htmlDependencies` are a separate Q2-native opt-in channel — see the "Two disjoint dep channels" note below. Not a protocol message; q2 receives the resolved q2-shaped form. **Failure semantics:** if `engine.dependencies(...)` throws after a successful `execute(...)`, the harness reports the failure as a hard error via `FromEngine::Error` (not a partial `executeResult`). q2 surfaces it as `ExecutionError::ExecutionFailed` and the render fails. This matches Q1's behavior — Q1 bubbles `dependencies()` errors up the same way. No partial-result shape is defined. |
   | `intermediateFiles(input)` | `IntermediateFiles` → `IntermediateFilesResult` | File list query. Needs LaunchEngine. |
   | `filterFormat`, `executeTargetSkipped`, `postprocess`, `canKeepSource`, `postRender` | **Deferred** | No q2 caller exists. When q2 grows callers, they'll appear as both trait methods (q2-native types) and protocol messages. |
   | `run(options)` | **Not included** | Interactive mode — fundamentally different (long-running, not request/response). Defer to a future plan. |
@@ -221,6 +221,11 @@ Define the message types used between Rust and Deno. Both sides need matching de
 
   The Deno harness bridges this: it receives `TsExecuteOptions` from q2, wraps the QMD text as a `MappedString`, and constructs the `ExecutionTarget` and `Format` objects the engine expects. Unlike the original plan, the harness does NOT need to call `quarto.markdownRegex.extractYaml()` — q2 provides the pre-extracted metadata directly.
 
+  **Q1 `ExecuteOptions` fields the protocol intentionally omits:**
+  - `dependencies: boolean` — Q1's two non-test callers always pass `true` (`render-files.ts:224`, `jupyter-embed.ts:602`). The flag bifurcates Jupyter widget-deps handling but has no q2-side use case. The harness sets `dependencies: true` unconditionally when invoking Q1-shaped engines; q2 never sees the flag. If a future need surfaces, add it then.
+  - `project: ProjectContext` — Q1 engines read only `project.isSingleFile` (knitr suppresses `projectDir` in single-file mode) and `project.temp` (Jupyter writes `EXECUTE_INFO`). The first is already on `EngineHostContext.is_single_file`; the second is covered by `EngineHostContext.runtime_dir` + per-call `TsExecuteOptions.temp_dir`. Sending the full `ProjectContext` would expose q2-internal types over the wire for no engine-readable gain.
+  - `previewServer: boolean`, `handledLanguages: string[]` — `previewServer` has no q2 caller; `handled_languages` is on the wire as `TsExecuteOptions.handled_languages` (renamed).
+
   **q2-side construction is confined to `TsEngine`.** All `TsMetadataValue`,
   `TsFormatInfo`, `TsSourceMapEntry`, etc. are constructed inside
   `crates/quarto-core/src/engine/ts_engine.rs` from q2-native sources:
@@ -230,11 +235,31 @@ Define the message types used between Rust and Deno. Both sides need matching de
     "ConfigValue → TsMetadataValue" appendix section. **Single flat
     map** — no Rust-side partition into execute/render/pandoc/metadata
     sub-buckets. The harness performs that partition using Q1's
-    canonical key lists from `@quarto/types` (Q1's existing types
-    package; not to be confused with the future Q2 `@quarto/api`
-    runtime-helpers package).
-  - `format.identifier` ← built from `StageContext.format` (q2-native
-    `Format`): `target_format`, `display_name`, `extension_name → base_format`.
+    canonical key lists (`kExecuteDefaultsKeys`, `kRenderDefaultsKeys`,
+    `kPandocDefaultsKeys`, `kIdentifierDefaultsKeys`) imported from
+    `~/src/quarto-cli/src/config/constants.ts`. (These lists live in
+    Q1's `src/config/constants.ts`, not in the `@quarto/types` package
+    — earlier drafts of this plan named the wrong path.)
+  - `format.identifier` ← built from q2-native `Format` in `StageContext`:
+    - `base-format` ← `Format.identifier.as_str()` — the underlying
+      Pandoc target (`"html"`, `"pdf"`, …; for `acm-html` this is
+      `"html"`, matching Q1's `parseFormatString(target).baseFormat`).
+    - `target-format` ← `Format.target_format` — the full
+      user-specified format string, e.g. `"acm-html"`, `"html+lua"`.
+      q2 stores variants/modifiers verbatim (verified at
+      `crates/quarto-core/src/format.rs:201, 217`).
+    - `display-name` ← `Format.display_name`.
+    - `Format.extension_name` is **not** forwarded — Q1's
+      `extension-name` has no engine consumer (only UI/link code
+      reads it: `format-html-links.ts`, `manuscript.ts`). See the
+      `TsFormatIdentifier` appendix block for the rationale.
+    - **Custom-format gotcha.** `Format.identifier::Custom(u32).as_str()`
+      currently returns the literal `"custom"` (`format.rs:44-58`),
+      losing the discriminant. `TsEngine::execute` MUST assert
+      `!matches!(fmt.identifier, FormatIdentifier::Custom(_))` until
+      a custom-format protocol field is added; the assert keeps a
+      silently-broken integration from shipping when the first
+      custom format lands. Tracked as a follow-up beads issue.
   - `params` ← extracted from `format.metadata["params"]` if present.
   - `source_map` ← flattened from `ExecutionContext.source_info` (Plan 0).
   - `handled_languages` ← from a shared constant `HANDLED_LANGUAGES`
@@ -246,13 +271,28 @@ Define the message types used between Rust and Deno. Both sides need matching de
 
   Fields used by the Julia engine (our validation target) — all reads
   happen on the harness side after partition:
-  - `format.execute["daemon"]`, `["fig-format"]`, `["fig-dpi"]`
+  - `format.execute["daemon"]`, `["daemon-restart"]`, `["fig-format"]`, `["fig-dpi"]`
   - `format.render["keep-hidden"]`, `["fig-pos"]`, `["produce-source-notebook"]`
   - `format.pandoc["to"]`
   - The whole `format.execute` map (passed to `jupyter.toMarkdown`)
   - The whole `format.pandoc` map (passed to format detection helpers)
   
   See `~/src/quarto-cli/src/resources/extension-subtrees/julia-engine/src/julia-engine.ts`.
+
+  **Two disjoint dep channels.** `TsExecuteResult.includes` carries
+  Q1-shaped pre-rendered fragments (HTML wrapper file paths,
+  `inHeader`/`beforeBody`/`afterBody`) that flow into Pandoc's include
+  mechanism via `ctx.includes`. `TsExecuteResult.html_dependencies`
+  carries structured CSS/JS file manifests `{ name, stylesheets,
+  scripts }` that flow into q2's `ArtifactStore` via
+  `store_html_dependencies` (`libs/{name}/…` layout, name-keyed
+  dedup). The two channels are populated by different sources and
+  consumed by different stages; the harness MUST route Q1's
+  `dependencies()` output to `includes`, and only emit
+  `html_dependencies` when an engine explicitly registers structured
+  deps via a Q2-native API (Plan 1b's `quarto.htmlDependency()`
+  helper from `@quarto/api`). No physical file should appear in both
+  fields.
 
 ### Phase 2: Shared subprocess management
 
@@ -285,52 +325,93 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
   ```rust
   pub struct TsEngineHost {
       transport: Mutex<Option<Box<dyn EngineTransport>>>,
+      /// Static EngineHostContext established at project init.
+      /// Sent verbatim with every `LaunchEngine` message. The protocol
+      /// permits per-engine overrides (see appendix), but the common
+      /// path uses this single stashed value — "in practice all engines
+      /// in a project share the same context."
+      host_context: EngineHostContext,
   }
 
   impl TsEngineHost {
-      pub fn new() -> Self;
+      /// Construct with the project's static context (pandoc_path,
+      /// runtime_dir, project_dir, is_single_file, etc.). Cheap — no
+      /// subprocess spawn yet. The context is built at
+      /// `ProjectContext::new` time (Plan 1c Phase 2) from project
+      /// sources including `BinaryDependencies.pandoc`.
+      pub fn new(host_context: EngineHostContext) -> Self;
       /// Ensure the subprocess is running. Lazily spawns on first call.
       pub fn ensure_started(&self) -> Result<()>;
       /// Send LoadEngine for the given module path, receive Loaded.
       /// Cheap (~10–50ms). Required before discovery calls.
       pub fn load_engine(&self, engine_path: &Path) -> Result<LoadEngineResult>;
       /// Send LaunchEngine for the (already-loaded) engine, receive
-      /// Launched. Engine-cost. Required before instance calls.
-      pub fn launch_engine(&self, engine: &str, ctx: &EngineHostContext)
-          -> Result<LaunchEngineResult>;
+      /// Launched. Uses the stashed `host_context`. Engine-cost.
+      /// Required before instance calls.
+      pub fn launch_engine(&self, engine: &str) -> Result<LaunchEngineResult>;
       /// Send a message routed to a specific engine (by name).
       pub fn send(&self, msg: &ToEngine) -> Result<()>;
       /// Receive the next response.
       pub fn recv(&self) -> Result<FromEngine>;
-      /// Shut down the entire subprocess (all engines).
+      /// Shut down the entire subprocess (all engines). Idempotent;
+      /// safe to call from `ProjectContext::Drop` via
+      /// `EngineRegistry::shutdown_all`.
       pub fn shutdown(&self) -> Result<()>;
   }
   ```
   The `TsEngineHost` is **shared across all TS engines** in a project
   render and across both passes of project rendering (Pass 1's
-  `EngineClaimsFileStage` may trigger spawn; Pass 2's
+  `EngineClaimsFileStage` (Plan 1c Phase 2) may trigger spawn; Pass 2's
   `EngineExecutionStage` reuses the running subprocess). It lives
   inside `EngineRegistry`'s `TsEngine` instances as `Arc<TsEngineHost>`
-  clones. The registry itself is **constructed by `ProjectPipeline`**
-  (`crates/quarto-core/src/project/orchestrator.rs`) at project init,
-  after extension discovery and before Pass 1 begins, stored as
-  `Arc<EngineRegistry>`, and threaded into every per-document
-  `StageContext` as `engines: Arc<EngineRegistry>`. The registry's
-  `engines` map is frozen once the `Arc` is handed out — Plan 1c's
-  discovery model has to fully complete extension loading before
-  Pass 1 starts. Inner mutation inside `TsEngine`'s `OnceLock`/`Mutex`
-  caches is unaffected. The existing `RenderConfig::engine_registry`
-  test override (`crates/quarto-core/src/pipeline.rs:112`) continues
-  to work — `ProjectPipeline` checks it before constructing fresh.
-  See Plan 1c for the construction-site details. Single-doc renders
-  use `DefaultProjectType` and follow the same path.
+  clones.
 
-- [ ] **Ship the placeholder bundle file** at
-    `ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js`. Plan 1a
-    creates this file (and the parent directories) with the placeholder
-    content shown in "Bundle embedding" below. Commit it to git so
-    `include_str!` succeeds in fresh clones. Plan 1b replaces the file
-    contents (not the path) with the real esbuild output.
+  The `Arc<EngineRegistry>` is **constructed at `ProjectContext`
+  construction time** after extension discovery — Plan 1c Phase 2
+  owns the construction sequence. The registry is threaded onto every
+  per-document `StageContext` as `registry: Arc<EngineRegistry>` so
+  both Pass 1 and Pass 2 consult the same registry and the same
+  shared subprocess. The registry's `engines` map is frozen once the
+  `Arc` is handed out; inner mutation inside `TsEngine`'s
+  `OnceLock`/`Mutex` caches and the registry's `aliases` /
+  `diagnostics` mutexes (Phase 4) is unaffected. Single-doc renders
+  go through `DefaultProjectType` and pick up the registry the same
+  way.
+
+  Test overrides migrate from `RenderConfig::engine_registry`
+  (`crates/quarto-core/src/pipeline.rs:112`) to building a
+  `ProjectContext` with a custom registry; see Plan 1c Phase 2 for
+  the migration details.
+
+- [ ] **Bundle source is deferred to Plan 1b.** Plan 1a does NOT
+    `include_str!` anything from `ts-packages/`. Instead, `ts_process.rs`
+    declares a function:
+    ```rust
+    fn bundle_source() -> Result<&'static str, ExecutionError> {
+        Err(ExecutionError::not_supported(
+            "@quarto/engine-host-deno bundle not yet available (Plan 1b)",
+        ))
+    }
+    ```
+    `TsEngineHost::ensure_started` calls `bundle_source()?` to obtain the
+    JS to write to a temp file. Plan 1b replaces the body with
+    `Ok(include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js"))`
+    along with shipping the `npm run build` that produces the file. The
+    `dist/` directory stays gitignored; Plan 1a does not touch it.
+    Plan 1a's tests use `MockTransport` (Phase 4), so they never reach
+    the bundle path; production-equivalent end-to-end coverage lives in
+    Plan 1c's echo-engine test.
+- [ ] **Add `quarto_util::quarto_runtime_dir() -> std::io::Result<PathBuf>`**.
+    Cross-platform via the `dirs` crate: prefer `dirs::runtime_dir()`
+    (`$XDG_RUNTIME_DIR` on Linux), fall back to `dirs::cache_dir()` on
+    macOS/Windows, append `quarto`, create-if-missing. Returns
+    `~/Library/Caches/quarto` on macOS, `%LOCALAPPDATA%/quarto` on
+    Windows. Distinct from the Jupyter runtime dir (which
+    `JupyterDaemon` accesses via `runtimelib::dirs::runtime_dir()` and
+    is correctly Jupyter-namespaced for kernel-connection files).
+    `EngineHostContext.runtime_dir` is sourced from this helper. Test:
+    returns a writable directory; respects `$XDG_RUNTIME_DIR`;
+    quarto-namespaced.
 - [ ] Spawn Deno with: `deno run --allow-all <engine-host-deno.js>`
   - `--allow-all` because engine extensions need file/net/process access
   - Consider more granular permissions later
@@ -506,28 +587,42 @@ filter-aware notebook conversion folds into `markdown_for_file`. See
   truth in the meantime.
 
 - [ ] **Relocate `HtmlDependency` and friends to `quarto-core::dependency`.**
-  Currently `pampa::lua::{HtmlDependency, TextInclude, IncludeLocation}` live
-  inside `pampa::lua`, gated by `#[cfg(not(target_arch = "wasm32"))]`
-  (`crates/pampa/src/lua/mod.rs:38`). Move the types to
+  Currently `pampa::lua::{HtmlDependency, TextInclude, IncludeLocation}` are
+  re-exported from `pampa::lua` (the underlying types live alongside
+  Lua-filter native-runtime code). Move the types to
   `crates/quarto-core/src/dependency.rs` (which already owns the consumer
-  helpers). `pampa::lua` re-exports them. The intent is to land
+  helpers `store_html_dependencies` and `push_text_includes`). `pampa::lua`
+  re-exports them for existing callers. The intent: land
   `html_dependencies: Vec<HtmlDependency>` on `ExecuteResult` without
   forcing `quarto-core` consumers to depend on the `pampa::lua` module.
-
-  > **CLARIFY LATER.** Earlier drafts of this plan described the gate as
-  > `#[cfg(feature = "lua-filter")]`; that was inaccurate. The real gate is
-  > the WASM exclusion above. Revisit whether the relocation still buys
-  > what we want once we look at how `quarto-core` actually pulls in
-  > `pampa` today, and whether `ExecuteResult.html_dependencies` needs any
-  > WASM gating of its own.
+  The earlier-mentioned `#[cfg(not(target_arch = "wasm32"))]` gate at
+  `pampa/src/lua/mod.rs:38` only guards `NativeRuntime`, not the dependency
+  types themselves; no WASM gating is needed on `ExecuteResult.html_dependencies`.
 
 - [ ] **Add `html_dependencies: Vec<HtmlDependency>` to `ExecuteResult`** in
   `crates/quarto-core/src/engine/context.rs`. `EngineExecutionStage` calls
   `crate::dependency::store_html_dependencies` on this field after each
-  execute, in addition to the existing `ctx.includes` plumbing. This is the
-  q2-native landing site for engine-emitted HTML deps; the harness collapses
-  Q1's two-phase `engineDependencies → dependencies()` into the single
-  resolved shape (see Phase 1).
+  execute, in addition to extending `ctx.includes` from `result.includes`.
+
+  **The two channels are disjoint** (see Phase 1's "Two disjoint dep
+  channels" note). `ExecuteResult.includes` (`PandocIncludes`) carries
+  pre-rendered HTML/text fragments from Q1-shaped engines (the harness
+  routes `engine.dependencies(...)` results here); `ExecuteResult.html_dependencies`
+  carries structured `{ name, stylesheets, scripts }` manifests from
+  engines that opt into a Q2-native registration API (Plan 1b's
+  `quarto.htmlDependency()` helper). Engines populate one or both;
+  q2 routes each to its own sink without dedup logic at the boundary.
+
+- [ ] **Dedup `HtmlDependency` by `name` in `store_html_dependencies`.**
+  Today the function does no dedup, so two engines emitting `{ name: "jquery", … }`
+  would both write to `libs/jquery/…` and clobber each other in the
+  artifact store. Add first-wins semantics (matching Q1's behavior at
+  `~/src/quarto-cli/src/command/render/pandoc-dependencies-html.ts:221-227`):
+  on a duplicate-name registration, the second registration is dropped
+  and a `DiagnosticMessage::warning` is pushed to the diagnostics vector
+  naming both registrants. The dedup happens at storage time
+  (q2's artifact-store-as-canonical-sink), unlike Q1 which dedupes at
+  injection time.
 
   **Deferred q2-native fields:** `preserve` (HTML preservation /
   postprocess) and `pandoc` (format-affecting options) are NOT added to
@@ -578,12 +673,18 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
       claims_language_cache: Mutex<HashMap<(String, Option<String>), Option<i32>>>,
       // Cache of claims_file(path, ext) results, scoped to one
       // project render (the `Arc<EngineRegistry>` lifetime owned by
-      // `ProjectPipeline`). Engines may inspect file content (Julia
-      // checks for `# %%` percent-script markers); without this
-      // cache, project scans re-read the same files for every
-      // (file, engine) pair.
+      // `ProjectContext`; see Plan 1c Phase 2). Engines may inspect
+      // file content (Julia checks for `# %%` percent-script markers);
+      // without this cache, project scans re-read the same files for
+      // every (file, engine) pair.
       // Cache key is the canonical path; the ext argument is derived
       // from the path so it isn't part of the key.
+      // Watch/preview caveat: when `ProjectContext` persists across
+      // rebuilds (single-page reload after edit), file content can
+      // change between renders but the cache will not invalidate.
+      // Today's behavior is "stale cache survives the rebuild";
+      // revisit when q2 grows watch-mode lifecycle hooks. See the
+      // cache-lifetime note further below.
       claims_file_cache: Mutex<HashMap<PathBuf, bool>>,
       // Static hints from _extension.yml (see Plan 1c).
       // None: not declared by the extension author.
@@ -617,12 +718,13 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     Engine-cost (Julia: 5+s). Required before any instance method.
   - `name()` and `is_available()` are local-only — never touch the
     subprocess.
-  Shutdown is on `TsEngineHost`, not per-engine. Called at end of
-  project render by `ProjectPipeline`'s tear-down path (the
-  `Arc<EngineRegistry>` constructed by `ProjectPipeline` is the
-  lifetime root that owns all `Arc<TsEngineHost>` clones; when the
-  pipeline drops at the end of the project render, the last `Arc`
-  drop triggers shutdown).
+  Shutdown is on `TsEngineHost`, not per-engine. The `Arc<EngineRegistry>`
+  lives on `ProjectContext` (see Plan 1c Phase 2) and is the lifetime
+  root for all `Arc<TsEngineHost>` clones; when `ProjectContext` drops
+  at the end of a render, the last `Arc<TsEngineHost>` drop triggers
+  `shutdown()`. Drop ordering: `ProjectContext::Drop` calls
+  `registry.shutdown_all()` → calls `host.shutdown()?` → log-on-error
+  (Drop can't propagate `Result`).
 
 - [ ] **Race-free init via harness idempotency.** `ensure_loaded` and
   `ensure_launched` use naive `OnceLock<T>` (read `get()`, send the
@@ -653,11 +755,17 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
   `Map<engineName, { discovery, instance? }>`, so the work is a few-line
   contract addition rather than a new Rust idiom.
 
-  **Test:** Plan 1a Phase 4 adds a regression test that races two
-  `ensure_launched` calls (two threads, `Barrier` synchronizing the
-  start), instruments the harness to count `engine.launch()`
-  invocations, and asserts exactly one. The test only fails if Plan 1b's
-  idempotency contract regresses.
+  **Test (Plan 1a, Rust-side invariant only).** Race two
+  `ensure_launched` calls on the same `TsEngine` (two threads,
+  `Barrier` synchronizing the start) against a `MockTransport` (see
+  the testing items below). Assert: `OnceLock` ends up populated
+  with a single `LaunchEngineResult`, no panic, and the
+  `LaunchEngine` message count observed by the mock is 1 or 2 (the
+  benign-race window — never 0, never > thread count). The
+  "engine.launch() invoked exactly once" assertion is **Plan 1b's
+  contract** and is tested in Plan 1b against the real harness;
+  end-to-end coverage of the Rust+harness composition lives in
+  Plan 1c's echo-engine integration test.
 
 - [ ] Implement `ExecutionEngine` trait — all methods that touch the
   subprocess go through `ensure_loaded` or `ensure_launched`:
@@ -729,46 +837,82 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
       avoid loading on first dispatch should declare hints.
 
     The cache is scoped to one project render — same lifetime as
-    the `Arc<EngineRegistry>` constructed by `ProjectPipeline` and
-    the `Arc<TsEngineHost>` clones it owns. A project scan that
-    consults N engines for M files would otherwise pay
+    the `Arc<EngineRegistry>` owned by `ProjectContext` (Plan 1c
+    Phase 2) and the `Arc<TsEngineHost>` clones it owns. A project
+    scan that consults N engines for M files would otherwise pay
     N×M file reads (engines like Julia inspect content for
     percent-script markers); the cache reduces that to N×M results
     but ≤M file reads per engine. The cache assumes the file's
     content does not change *during* the render — a reasonable
     invariant since q2 reads inputs once at pipeline entry.
-    Engine-content-aware caching across renders is out of scope
-    (would require mtime/hash invalidation; the Phase-8 profile
-    cache does this for `DocumentProfile`, not for engine claims).
+
+    **Watch/preview caveat.** When `ProjectContext` persists across
+    rebuilds (e.g., a watch-mode preview server reusing the same
+    context for incremental rerenders), file content can change
+    between renders but the cache will not invalidate. Today's
+    behavior is "stale cache survives the rebuild." Acceptable for
+    Plan 1a's scope — engines that key on file content
+    (Julia checking for percent-script markers) are unlikely to see
+    the markers added/removed mid-session. Revisit when q2 grows
+    explicit watch-mode lifecycle hooks; the right fix is probably
+    a `clear_caches()` call invoked between rebuilds, not mtime/
+    hash invalidation. Engine-content-aware caching across renders
+    is otherwise out of scope (the Phase-8 profile cache does this
+    for `DocumentProfile`, not for engine claims).
 
   **Hint validation at load time:** when `LoadEngine` returns
   `discovery.valid_extensions`, validate that any non-empty
   `file_extension_hints` superset-contains it. If the engine claims
-  extensions outside the declared hints, emit a warning naming the
-  extensions and the engine — the static-hint pre-filter would silently
-  miss those claims.
+  extensions outside the declared hints, emit a `DiagnosticMessage::warning`
+  naming the extensions and the engine — the static-hint pre-filter
+  would silently miss those claims. Same channel for the missing-hints
+  cost note (TS engines without `file_extension_hints` trigger
+  `LoadEngine` on every `.qmd` render). All Plan-1a-time engine
+  warnings/errors flow through `DiagnosticMessage` (q2's standard
+  user-facing diagnostic channel — `crates/quarto-error-reporting/src/diagnostic.rs:122-187`),
+  not `tracing::warn!`. The registry holds
+  `pub diagnostics: Mutex<Vec<DiagnosticMessage>>` (see registry-state
+  block below); `ProjectContext` drains it at end of init and forwards
+  to the pipeline observer. `tracing::warn!` is reserved for operator
+  logging.
+
+  **Registry state added by Plan 1a.** The `EngineRegistry` carries two
+  mutex-protected maps in addition to its immutable `engines` map:
+  ```rust
+  pub struct EngineRegistry {
+      engines:     HashMap<String, Arc<dyn ExecutionEngine>>,        // immutable post-construction
+      aliases:     Mutex<HashMap<String, ExtensionId>>,              // runtime_name → extension_id, lazily populated
+      diagnostics: Mutex<Vec<DiagnosticMessage>>,                    // hint-validation, missing-hints, name-collision warnings
+  }
+  ```
+  Both mutexes are independent of `TsEngineHost`'s transport mutex.
+  Following the `JupyterDaemon` pattern (`crates/quarto-core/src/engine/jupyter/daemon.rs`)
+  — separate locks for separate concerns; no cross-locking.
 
   **Name validation at load time:** when `name_declared` is true,
   assert `LoadEngineResult.name == self.name`. Mismatch is a hard
   error pointing at the YAML: `Engine extension declares 'name: {self.name}'
   in _extension.yml but the loaded module reports 'name: {actual}'.
   Update _extension.yml or the engine module's name property.`
-  When `name_declared` is false, the registry's
-  `runtime_name → extension_id` alias map is updated with
-  `LoadEngineResult.name → self.name` so subsequent lookups by
-  runtime name resolve to this engine.
+  When `name_declared` is false, the registry's `aliases` map is
+  updated with `LoadEngineResult.name → self.name` so subsequent
+  lookups by runtime name resolve to this engine. **Insertion is
+  transactional**: a single `aliases.lock()` covers both the
+  collision check and the insert, so two concurrent `LoadEngine`
+  round-trips for different extensions returning the same runtime
+  name produce a deterministic hard error on whichever ran second.
 
   **Name-collision policy: hard error.** Any of the following is a
   hard error that fails the render with a clear message naming both
   conflicting engines:
 
   1. Two extensions declare the same `name` in their `_extension.yml`.
-     The error fires at registry construction time in `ProjectPipeline`,
+     The error fires at registry construction time (Plan 1c Phase 2),
      before Pass 1 begins.
   2. Two lazy-loaded engines (no declared name) self-report the same
-     runtime `name` from `LoadEngine`. The error fires when the second
-     engine's `LoadEngineResult.name` would overwrite the first entry
-     in the alias map.
+     runtime `name` from `LoadEngine`. The error fires under the
+     `aliases.lock()` when the second engine's `LoadEngineResult.name`
+     would overwrite the first entry.
   3. A lazy-loaded engine self-reports a name that collides with a
      built-in (`markdown`, `knitr`, `jupyter`) or another already-known
      declared engine. Same error.
@@ -827,49 +971,50 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     request-response over a single channel. All TS engines serialize through
     the same transport Mutex. The `claims_language_cache` mutex is separate
     and uncontended in the common case.
-- [ ] **Create test fixture
-    `crates/quarto-core/tests/fixtures/stub-engine-host.js`** — a
-    hand-written ~30-line Deno script that responds to canned protocol
-    messages. **Not** the bundled output of Plan 1b's `host.ts`; this is
-    a deliberately minimal stub that lets Plan 1a tests run against a
-    known-good counterparty without depending on Plan 1b's bundle quality
-    or instrumentation. Behavior:
-    - Reads JSON lines from stdin, parses, dispatches by `type`.
-    - `loadEngine` → respond with `{ type: "loaded", discovery: { name: "stub", validExtensions: [] } }`.
-    - `launchEngine` → respond with `{ type: "launched", instance: { canFreeze: false, generatesFigures: false } }`. Optionally write a counter to stderr so the race test can grep for invocations.
-    - `claimsLanguage` → respond with `{ type: "claimsLanguageResult", result: msg.language === "stub" ? 1 : null }`.
-    - `claimsFile` → respond with `{ type: "claimsFileResult", result: false }`.
-    - `execute` → respond with a canned `executeResult` echoing `options.input` markdown unchanged.
-    - `intermediateFiles` → respond with `{ type: "intermediateFilesResult", result: undefined }`.
-    - `shutdown` → exit 0.
-    - Anything else → respond with `error`.
-    Plan 1a's tests below all use this fixture, not the embedded bundle.
-- [ ] Write test with the stub fixture: spawn a `TsEngineHost` against
-    `tests/fixtures/stub-engine-host.js` (overriding the embedded bundle
-    via a test-only constructor `TsEngineHost::with_script_path`); send
-    a `LoadEngine` followed by a `ClaimsLanguage`; verify the responses
-    round-trip cleanly. The full end-to-end test that exercises the real
-    Plan 1b bundle lives in Plan 1c (echo engine).
-- [ ] Write test for the state machine: a TsEngine that has been loaded but
-    not launched can answer discovery; calling execute triggers launch
-    exactly once.
-- [ ] Write test for race-free init via harness idempotency: two threads
-    concurrently call `ensure_launched()` on the same `TsEngine`,
-    synchronized to start at the same instant via `std::sync::Barrier`.
-    Use a variant of `tests/fixtures/stub-engine-host.js` that writes a
-    line to stderr each time it **actually invokes the engine's `launch()`**
-    (not each time it receives a `launchEngine` message). The stub
-    fixture must implement the same idempotency contract as the real
-    Plan 1b harness: maintain a `Map<engineName, instance>`, and on a
-    `launchEngine` for an already-launched engine respond with the
-    cached `Launched` without re-invoking `launch()` and without
-    emitting the stderr line. The test captures the subprocess's stderr
-    and asserts **exactly one** such line appears. The stub's
-    idempotency requirement is the contract under test — if the stub
-    emitted a line per message instead of per actual launch, the test
-    would assert the wrong invariant. This protects the Plan-1b-side
-    idempotency contract that lets the Rust side use naive
-    `OnceLock<...>`.
+- [ ] **Create `MockTransport` test helper.** A test-only impl of
+    `EngineTransport` (under `#[cfg(test)]` in
+    `crates/quarto-core/src/engine/ts_process.rs`) backed by a
+    `VecDeque<FromEngine>` of canned responses and a `Vec<ToEngine>`
+    capturing every sent message. Exposes:
+    ```rust
+    impl MockTransport {
+        pub fn with_responses(responses: Vec<FromEngine>) -> Self;
+        pub fn sent_messages(&self) -> &[ToEngine];
+    }
+    ```
+    Plus a test-only constructor `TsEngineHost::with_transport(Box<dyn EngineTransport>)`
+    that bypasses the subprocess spawn. All Phase 4 unit tests use
+    `MockTransport`; no Deno required to run Plan 1a's test suite.
+
+    End-to-end coverage of the real Plan 1b bundle lives in
+    Plan 1c's echo-engine integration test (Plan 1c Phase 3); the
+    harness-side idempotency contract is tested in Plan 1b directly
+    against Plan 1b's harness. Plan 1a does not own subprocess-level
+    fidelity tests.
+- [ ] **Optional `StdioTransport` smoke test.** A ~5-line Deno fixture
+    (`tests/fixtures/echo-line.js`) that reads one JSON line from stdin
+    and writes back a canned `Loaded` response. Used in a single test
+    that asserts `StdioTransport`'s JSON-lines framing across a real
+    process boundary works. Skipped if `deno` is not on PATH (use the
+    `has_deno()` helper pattern). Engine semantics are not exercised
+    here — only transport.
+- [ ] Write `MockTransport` round-trip test: build a `TsEngineHost`
+    via `with_transport`; send a `LoadEngine` followed by a
+    `ClaimsLanguage`; assert the response round-trips and that the
+    captured `sent_messages()` contains the expected sequence.
+- [ ] Write state-machine test: a `TsEngine` backed by a
+    `MockTransport` answers discovery without triggering
+    `LaunchEngine`; calling `execute` triggers `LaunchEngine` exactly
+    once on the wire (one `ToEngine::LaunchEngine` in the captured
+    log).
+- [ ] Write race-free-init test: two threads concurrently call
+    `ensure_launched()` on the same `TsEngine` (synchronized via
+    `std::sync::Barrier`) against a `MockTransport` whose responses
+    are pre-seeded with two `Launched` results. Assert: `OnceLock`
+    converges to a single value, no panic, captured `LaunchEngine`
+    message count is 1 or 2 (the benign-race window — never 0,
+    never > 2). This tests the Rust-side invariant Plan 1a owns; the
+    "engine.launch() invoked exactly once" assertion lives in Plan 1b.
 
 ## Design Notes
 
@@ -891,19 +1036,16 @@ correct engine within the subprocess. The harness maintains a
 `Map<string, { discovery, instance? }>` internally — `instance` is undefined
 until `LaunchEngine` runs for that engine.
 
-The lifecycle is managed by `TsEngineHost`. The host's `Arc` clones live
-inside the `EngineRegistry`'s `TsEngine` instances. The registry itself
-is constructed by `ProjectPipeline`
-(`crates/quarto-core/src/project/orchestrator.rs`) at project init,
-after extension discovery and before Pass 1 begins, and is held as
-`Arc<EngineRegistry>`. The orchestrator threads it into every
-per-document `StageContext` as `engines: Arc<EngineRegistry>` so both
-Pass 1 (`EngineClaimsFileStage`) and Pass 2 (`EngineExecutionStage`)
-consult the same registry and the same shared subprocess. Individual
-`TsEngine` structs hold the `Arc<TsEngineHost>` clone plus their engine
-name. The existing `RenderConfig::engine_registry` field
-(`crates/quarto-core/src/pipeline.rs:112`) continues to serve as a test
-override; `ProjectPipeline` checks it before constructing fresh.
+The lifecycle is managed by `TsEngineHost`. See Phase 2 for the
+authoritative ownership model: `Arc<EngineRegistry>` is constructed
+at `ProjectContext` construction time (Plan 1c Phase 2 owns the
+construction sequence), threaded onto per-document `StageContext` as
+`registry: Arc<EngineRegistry>`, and shared across Pass 1
+(`EngineClaimsFileStage` — Plan 1c) and Pass 2 (`EngineExecutionStage`).
+Individual `TsEngine` structs hold `Arc<TsEngineHost>` clones plus
+their engine name. Test overrides migrate from
+`RenderConfig::engine_registry` to building a `ProjectContext` with
+a custom registry; see Plan 1c Phase 2.
 
 Future-WASM compatibility: the `EngineTransport` trait abstracts the
 wire today (`StdioTransport`); a future `WebSocketTransport` for a
@@ -925,12 +1067,16 @@ architecture would pay; Plan 1a does not promise that behavior.
 In practice this is cheaper than it sounds for daemon-backed engines.
 Quarto's daemon-using engines (Jupyter, Julia) deliberately spawn their
 daemons as detached processes that outlive any single render — they're
-discovered on the next launch via transport files (`jupyter_transport.txt`,
-`julia_transport.txt`) in the runtime directory. So a SIGKILL on the
-harness costs us roughly: subprocess respawn (~100-200ms) + module
-re-import + `LaunchEngine` round-trip (which for daemon-backed engines is
-mostly a transport-file read and socket reconnect). Not a full daemon
-relaunch. For trivial engines without a daemon, the cost is even lower.
+discovered on the next launch via transport files in the runtime
+directory. Julia uses a single fixed name (`julia_transport.txt` in
+`juliaRuntimeDir()`); Jupyter uses md5-hashed-per-target filenames in
+a `jt/` subdirectory of the Jupyter runtime dir
+(`~/src/quarto-cli/src/execute/jupyter/jupyter-kernel.ts:308-324`).
+So a SIGKILL on the harness costs us roughly: subprocess respawn
+(~100-200ms) + module re-import + `LaunchEngine` round-trip (which
+for daemon-backed engines is mostly a transport-file read and socket
+reconnect). Not a full daemon relaunch. For trivial engines without
+a daemon, the cost is even lower.
 
 Cancellation/timeout therefore exercises this path more often (since we
 SIGKILL on every cancel, having dropped cooperative cancel — see Phase 2
@@ -1026,45 +1172,51 @@ The harness does **not** override `console.*` or reassign `Deno.stdout`
 Plan 1b's "Stdout/stderr contract" design note for the engine-author-
 facing rules.
 
-### Bundle embedding
+### Bundle source — deferred to Plan 1b
 
-The harness bundle is embedded in the q2 binary via
-`include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
-in `ts_process.rs`, gated behind `#[cfg(not(target_arch = "wasm32"))]`.
-The path uses four `..`s because `include_str!` resolves relative to the
-source file at `crates/quarto-core/src/engine/ts_process.rs`; four levels
-up reaches the repo root, where `ts-packages/` lives.
+Plan 1a does **not** embed a harness bundle. `ts_process.rs` declares:
 
-**Plan 1a ships a placeholder bundle file** — the path
-`ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js` must exist
-for `include_str!` to compile. Plan 1a creates this file with a single
-line of placeholder content:
-
-```javascript
-console.error("@quarto/engine-host-deno bundle is a placeholder. Run 'npm run build' in ts-packages/quarto-engine-host-deno to produce the real bundle (Plan 1b).");
-Deno.exit(1);
+```rust
+fn bundle_source() -> Result<&'static str, ExecutionError> {
+    Err(ExecutionError::not_supported(
+        "@quarto/engine-host-deno bundle not yet available (Plan 1b)",
+    ))
+}
 ```
 
-The file goes in git so checkouts compile cleanly. Plan 1b replaces the
-content with the real esbuild output. The file path is permanent across
-both plans; only the bytes change.
+`TsEngineHost::ensure_started` calls `bundle_source()?` to obtain the JS
+to write to a temp file and run with `deno run --allow-all <tempfile>`.
+Until Plan 1b lands, any production attempt to launch a TS engine fails
+with this clear error.
 
-This separation lets Plan 1a land standalone — the Rust code compiles
-and Plan 1a's tests run against a hand-written stub harness fixture
-(see Phase 4 testing items), not the embedded placeholder. Production
-use of TS engine extensions requires Plan 1b's bundle to have replaced
-the placeholder; until then, any attempt to actually launch a TS engine
-fails immediately with the placeholder's error message — clear, actionable.
+Plan 1b replaces the body with the real `include_str!`:
 
-At runtime (with the real bundle), the embedded string is written to a
-temp file and executed with `deno run --allow-all <tempfile>`. The real
-bundle is expected to be 200–500 KB depending on `@quarto/api/jupyter`
-complexity (see Plan 1b's "Bundle size note" for details and possible
-future mitigations such as a cargo feature gate).
+```rust
+fn bundle_source() -> Result<&'static str, ExecutionError> {
+    Ok(include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js"))
+}
+```
+
+The path uses four `..`s because `include_str!` resolves relative to
+`crates/quarto-core/src/engine/ts_process.rs`; four levels up reaches the
+repo root, where `ts-packages/` lives. Plan 1b's `npm run build`
+produces the file; the `dist/` directory is gitignored (build artifact),
+so fresh clones produce it via the build step. Plan 1a's tests use
+`MockTransport` (see Phase 4 testing items) and never touch the bundle
+path. The bundle is expected to be 200–500 KB depending on
+`@quarto/api/jupyter` complexity (see Plan 1b's "Bundle size note" for
+details and possible future mitigations such as a cargo feature gate).
 
 ## Success Criteria
 
-- [ ] Can spawn a Deno subprocess, send/receive JSON messages
+- [ ] `MockTransport`-based round-trip works: `TsEngineHost::with_transport`
+  test constructor lets unit tests exercise `LoadEngine`/`LaunchEngine`/
+  discovery/execute/intermediateFiles without spawning Deno
+- [ ] Optional `StdioTransport` smoke test against a 5-line `echo-line.js`
+  fixture confirms JSON-lines framing across a real process boundary
+  (skipped if `deno` not on PATH)
+- [ ] End-to-end against the real Plan 1b bundle is exercised in
+  Plan 1c's echo-engine integration test, not here
 - [ ] Two-step lazy lifecycle: `LoadEngine` runs without `LaunchEngine`;
   discovery methods don't trigger launch
 - [ ] `TsEngine` implements `ExecutionEngine` (discovery, file conversion,
@@ -1074,24 +1226,31 @@ future mitigations such as a cargo feature gate).
   `claims_file` per Phase 3; no `partitioned_markdown` method exists on
   the trait or in the protocol
 - [ ] `ExecuteResult.html_dependencies: Vec<HtmlDependency>` is populated
-  by `TsEngine::execute` from the harness-resolved deps and consumed by
-  `EngineExecutionStage` via the existing `store_html_dependencies` helper
+  by `TsEngine::execute` from harness-emitted structured deps; the
+  Q1-shaped `dependencies()` resolution path populates `ExecuteResult.includes`
+  (the channels are disjoint per Phase 1's "Two disjoint dep channels")
+- [ ] `store_html_dependencies` dedupes by `name` (first-wins) and emits a
+  `DiagnosticMessage::warning` on duplicate registration
 - [ ] `HtmlDependency`/`TextInclude` relocated from `pampa::lua` to
   `quarto-core::dependency` with re-export
 - [ ] `HANDLED_LANGUAGES` constant introduced; knitr's hardcoded list reads
   from it; `TsEngine::execute` populates `TsExecuteOptions.handled_languages`
   from it
 - [ ] `ExecutionError::NotSupported(&'static str)` variant added
+- [ ] `EngineRegistry` carries `aliases: Mutex<HashMap<String, ExtensionId>>`
+  and `diagnostics: Mutex<Vec<DiagnosticMessage>>`; alias insertion is
+  transactional under a single `lock()`
+- [ ] `quarto_util::quarto_runtime_dir()` helper added; sourced into
+  `EngineHostContext.runtime_dir`
+- [ ] Bundle source is `bundle_source() -> Err(NotSupported)` until
+  Plan 1b replaces the body with the real `include_str!`
 - [ ] Deno-not-installed case produces a clear error message
 - [ ] Timeouts and cancellation use SIGKILL directly (no cooperative
   cancel); cancellation token wires through to the same path
-- [ ] Tests requiring Deno are skipped if Deno is absent. Use the same pattern
-  as pandoc tests: a runtime `has_deno()` helper that checks PATH, and tests
-  that need Deno call it and return early (effectively skipping) if absent.
-  No `#[ignore]` attribute — tests run but gracefully degrade.
 - [ ] All existing tests pass (no regressions)
 - [ ] All protocol message types have serialization round-trip tests
-- [ ] (Harness dispatching is Plan 1b's success criterion, not this plan's)
+- [ ] (Harness dispatching, idempotency, and bundle-build are Plan 1b's
+  success criteria, not this plan's)
 
 ## Appendix: Protocol Data Types
 
@@ -1132,8 +1291,29 @@ struct EngineHostContext {
 
     // Paths for QuartoAPI construction
     resource_dir: String,         // q2's bundled resources
-    runtime_dir: String,          // q2's runtime directory
-    pandoc_path: String,          // absolute path to pandoc binary
+    runtime_dir: String,          // quarto-app-scoped runtime directory:
+                                  // $XDG_RUNTIME_DIR/quarto on Linux,
+                                  // ~/Library/Caches/quarto on macOS,
+                                  // %LOCALAPPDATA%/quarto on Windows.
+                                  // Sourced from `quarto_util::quarto_runtime_dir()`
+                                  // (added by Plan 1a Phase 2). Distinct from the
+                                  // Jupyter runtime dir which JupyterDaemon
+                                  // accesses via `runtimelib::dirs::runtime_dir()`
+                                  // for kernel connection files — that's the
+                                  // Jupyter convention and is correct for that
+                                  // purpose.
+    pandoc_path: Option<String>,  // Absolute path to pandoc binary, or None
+                                  // if pandoc isn't on PATH and `QUARTO_PANDOC`
+                                  // isn't set. Sourced from
+                                  // `BinaryDependencies.pandoc` (which
+                                  // honors `QUARTO_PANDOC` env var, then
+                                  // falls back to `which::which("pandoc")`).
+                                  // Today no TS engine reads this — the Julia
+                                  // engine emits Pandoc-compatible markdown
+                                  // and lets the q2 driver invoke pandoc
+                                  // separately. Field is forward-compat for
+                                  // engines or `@quarto/api` helpers that
+                                  // need to invoke pandoc directly.
 
     // System info for QuartoAPI
     is_interactive_session: bool,
@@ -1184,12 +1364,14 @@ struct TsPandocAttr {
 // the map into Q1's nested `Format` shape (`format.execute`, `format.render`,
 // `format.pandoc`, `format.metadata`) using Q1's canonical key lists
 // (`kExecuteDefaultsKeys`, `kRenderDefaultsKeys`, `kPandocDefaultsKeys`,
-// `kIdentifierDefaultsKeys`) imported from `@quarto/types` (Q1's existing
-// types package — not the future Q2 `@quarto/api` runtime-helpers package).
+// `kIdentifierDefaultsKeys`) imported from
+// `~/src/quarto-cli/src/config/constants.ts` (Q1's quarto-cli source —
+// NOT the `@quarto/types` package; earlier drafts of this plan named
+// the wrong path).
 // Why move the partition to the harness: the lists ARE Q1 — keeping them
 // on the side that already speaks Q1's vocabulary means automatic key-set
-// updates when we sync `@quarto/types` from Q1, no Rust-side translation
-// table to maintain. q2's `Format` (`crates/quarto-core/src/format.rs`)
+// updates when we sync from Q1, no Rust-side translation table to
+// maintain. q2's `Format` (`crates/quarto-core/src/format.rs:131`)
 // carries the identifier triple plus q2-internal fields (`extension_name`,
 // `output_extension`, `native_pipeline`) that don't cross the protocol;
 // the merged map is the source of truth for every config key engines
@@ -1236,6 +1418,37 @@ enum TsMetadataValue {
     Map(HashMap<String, TsMetadataValue>),
     Null,
 }
+
+// === Path conventions on the wire ===
+//
+// All file-path strings in the protocol are **absolute and lexically
+// normalized** (no symlink resolution). This applies to
+// `TsExecuteOptions.source_path`, `TsSourcePosition.file`, and any
+// future path-typed field. Normalization is performed in `TsEngine`
+// before message serialization: a relative path is joined with
+// `ExecutionContext.cwd`; the result is `path.normalize()`-equivalent
+// (resolve `.` / `..` lexically; do NOT call `canonicalize` / follow
+// symlinks). Windows drive letters are upper-cased. Matches Q1's
+// `normalizePath` (`~/src/quarto-cli/src/core/path.ts:319-328`).
+// The harness may rely on string equality between two wire paths
+// referring to the same file.
+//
+// Synthetic source keys (e.g., Plan 1c's `"…::converted"` keys for
+// `markdownForFile` outputs) never appear on the wire as
+// `TsSourcePosition.file` — pieces with no real source flatten to
+// `source: None` (the existing `FilterProvenance` rule) before
+// serialization.
+//
+// Files that don't exist on disk: the harness's source-map decoder
+// must tolerate `ENOENT` gracefully (in-memory-only files,
+// deleted-since-execution files); provenance for the affected piece
+// falls back to "unmappable." See Plan 1b's source-map decoder spec.
+//
+// Normalization is intentionally local to `TsEngine`. Pushing it down
+// to `SourceContext::add_file` would affect every consumer (ariadne
+// snippets, trace export, IDE diagnostics) and is out of scope; if a
+// future plan needs the same contract for non-engine uses, the right
+// move is normalization at `SourceContext` registration time.
 
 // === Source map (Plan 0 → Plan 1a bridge) ===
 
@@ -1339,21 +1552,34 @@ struct TsExecuteOptions {
 // === Execute result (Deno → Rust) ===
 
 // Note: this is the response shape AFTER the harness has folded in
-// `engine.dependencies()` resolution. q2 receives resolved
-// `htmlDependencies` (file paths), not Q1's deferred `engineDependencies`
-// map.
+// `engine.dependencies()` resolution. The two dep channels are disjoint
+// (see Phase 1's "Two disjoint dep channels" note):
+// - `includes` carries Q1-shaped pre-rendered fragments. The harness
+//   routes the `DependenciesResult.includes` from Q1's
+//   `engine.dependencies(...)` here.
+// - `html_dependencies` carries structured `{ name, stylesheets, scripts }`
+//   manifests from engines that opt into the Q2-native registration API
+//   (Plan 1b's `quarto.htmlDependency()` helper). For Q1-shaped engines,
+//   this field is left empty.
+//
+// `needs_postprocess` is intentionally NOT on the wire: q2 has no
+// postprocess stage today and no consumer for the flag. It will return
+// when q2 grows engine post-pandoc hooks, alongside the corresponding
+// pipeline stage. See `claude-notes/plans/2026-04-18-html-js-deps-design.md`.
 struct TsExecuteResult {
     markdown: String,
     supporting: Vec<String>,
     filters: Vec<String>,
     includes: Option<TsPandocIncludes>,
-    needs_postprocess: bool,
-    // Resolved by the harness: when engine.execute returned
-    // `engineDependencies`, the harness called `engine.dependencies(...)`,
-    // wrote any required files to lib_dir, and produced this q2-shaped
-    // list. q2-side `TsEngine::execute` translates each `TsHtmlDependency`
-    // into `quarto_core::dependency::HtmlDependency` (Vec<String> →
-    // Vec<PathBuf>) and stores the result on `ExecuteResult.html_dependencies`.
+    // Populated by engines that opt into Q2-native structured-deps
+    // registration via Plan 1b's `quarto.htmlDependency()` helper.
+    // Q1-shaped `dependencies()` resolution does NOT populate this
+    // field; it populates `includes` instead. q2-side `TsEngine::execute`
+    // translates each `TsHtmlDependency` into
+    // `quarto_core::dependency::HtmlDependency` (Vec<String> →
+    // Vec<PathBuf>) and stores the result on
+    // `ExecuteResult.html_dependencies`. Path contract: see
+    // `TsHtmlDependency` block below.
     html_dependencies: Vec<TsHtmlDependency>,
 }
 
@@ -1384,10 +1610,12 @@ typed so that (a) unit tests can construct values without raw JSON strings,
 a single flat metadata map plus the identifier triple. The harness
 partitions `metadata` into Q1's nested `Format` shape (execute, render,
 pandoc, metadata sub-buckets) using Q1's canonical key lists imported
-from `@quarto/types` (Q1's existing types package). Why this side: the
-lists ARE Q1, and keeping them on the side that already speaks Q1's
-vocabulary means automatic key-set updates when we sync `@quarto/types`.
-q2's `Format` (in `crates/quarto-core/src/format.rs`) carries the
+from `~/src/quarto-cli/src/config/constants.ts` (Q1's quarto-cli source
+— NOT the `@quarto/types` package; earlier drafts of this plan named
+the wrong path). Why this side: the lists ARE Q1, and keeping them on
+the side that already speaks Q1's vocabulary means automatic key-set
+updates when we sync from Q1.
+q2's `Format` (in `crates/quarto-core/src/format.rs:131`) carries the
 identifier triple plus q2-internal fields (`extension_name`,
 `output_extension`, `native_pipeline`) that don't cross the protocol;
 the merged `doc.ast.meta` is the source of truth for every config key
@@ -1438,7 +1666,7 @@ Conversion rules (applied in `TsEngine` when constructing
 |---|---|
 | `Scalar(Yaml::String(s))` | `String(s)` |
 | `Scalar(Yaml::Integer(i))` | `Number(i as f64)` |
-| `Scalar(Yaml::Real(s))` | `Number(s.parse::<f64>())` (matches Q1's JSON behavior; falls back to `String(s)` if unparseable) |
+| `Scalar(Yaml::Real(s))` | `Number(s.parse::<f64>())` if finite; `String(s)` if non-finite (`.inf` / `.nan` / `+/-Infinity`). Rationale: `serde_json::Number::from_f64` returns `None` for non-finite values, so the path fallback is exercised in practice (see test fixtures in `crates/quarto-yaml-validation/src/schema/helpers.rs`). q2 deliberately preserves the YAML literal as a string rather than collapsing to `Null` the way Q1's `JSON.stringify` does — Q1's behavior loses information; q2's keeps it. No current engine reads a non-finite float from format config, so the divergence is observable but not load-bearing. |
 | `Scalar(Yaml::Boolean(b))` | `Bool(b)` |
 | `Scalar(Yaml::Null)` / `Scalar(Yaml::BadValue)` / `Scalar(Yaml::Alias(_))` | `Null` |
 | `Scalar(Yaml::Array)` / `Scalar(Yaml::Hash)` | recurse |
@@ -1447,7 +1675,7 @@ Conversion rules (applied in `TsEngine` when constructing
 | `Path(s)` | resolved to absolute `String(_)` at metadata-merge time. q2 already does this for project paths via `adjust_paths_to_document_dir`; if any unresolved `Path` reaches `TsEngine`, fall back to `String(s)` (the only Q1 engine consumer of path-shaped config keys is Jupyter's `kIpynbFilters`, which resolves them itself relative to the document directory). |
 | `Glob(s)` | expand to `Array(Vec<String>)` at metadata-merge time. If unexpanded, fall back to `String(s)` and document the limitation. No Q1 engine reads a glob from `format.execute/render/pandoc` today. |
 | `Expr(s)` | evaluate at metadata-merge time, or `String(s)` if not resolvable. No Q1 engine reads an `Expr` from format config today. |
-| `PandocInlines(_)` / `PandocBlocks(_)` | should not appear in execute/render/pandoc/identifier sections at the engine boundary. Defensive policy: stringify via Pandoc-stringify (matching `pandocStringify` semantics) and emit `String(text)`, plus a `DiagnosticMessage::warning` in dev builds to flag the unexpected shape. |
+| `PandocInlines(_)` / `PandocBlocks(_)` | should not appear in execute/render/pandoc/identifier sections at the engine boundary. Defensive policy: stringify via Pandoc-stringify (matching `pandocStringify` semantics) and emit `String(text)`, plus a `DiagnosticMessage::warning` (gated by `cfg(debug_assertions)`) to flag the unexpected shape. |
 
 **Why JSON-shaped is sufficient:** the audit established that Q1 engines
 read scalars, scalar-arrays, and scalar-maps only. The richer

@@ -373,18 +373,35 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   construction is the natural pairing for that data.
 
   Construction sequence (executed by `ProjectContext::new` or its caller,
-  after extensions are discovered):
+  after extensions are discovered and `BinaryDependencies::discover()`
+  has run):
 
-  1. Construct `Arc::new(TsEngineHost::new())` once. The subprocess is
-     **not** spawned here — `TsEngineHost::new` is cheap; first
-     `ensure_started()` (triggered by the first protocol round-trip)
-     is what actually launches Deno.
-  2. Start with `EngineRegistry::new()` (built-in engines: knitr,
+  1. **Build the static `EngineHostContext`** from project sources:
+     `project_dir`, `is_single_file`, `resource_dir`, `runtime_dir`
+     (via `quarto_util::quarto_runtime_dir()` — Plan 1a Phase 2),
+     `pandoc_path: Option<String>` (from `BinaryDependencies.pandoc`,
+     stringified if `Some`), `is_interactive_session`, `running_in_ci`,
+     `quarto_version` (`env!("CARGO_PKG_VERSION")`).
+  2. Construct `Arc::new(TsEngineHost::new(host_context))` once,
+     stashing the context. The subprocess is **not** spawned here —
+     `TsEngineHost::new` is cheap; first `ensure_started()` (triggered
+     by the first protocol round-trip) is what actually launches Deno.
+  3. Start with `EngineRegistry::new()` (built-in engines: knitr,
      jupyter, markdown — registered in that order to match Q1's
-     tie-break order in engine.ts:49–53).
-  3. Add a `runtime_name → extension_id` alias map field on the
-     registry. Empty at construction; populated lazily as TS engines
-     are loaded (see registration step 5 below and Phase 4 of Plan 1a).
+     tie-break order in engine.ts:49–53). The struct has three
+     mutex-protected fields beyond the immutable `engines` map:
+     ```rust
+     pub struct EngineRegistry {
+         engines:     HashMap<String, Arc<dyn ExecutionEngine>>,  // immutable post-construction
+         aliases:     Mutex<HashMap<String, ExtensionId>>,        // runtime_name → extension_id
+         diagnostics: Mutex<Vec<DiagnosticMessage>>,              // hint-validation, name-collision warnings
+     }
+     ```
+     `aliases` and `diagnostics` are empty at construction; both are
+     mutated under their own `lock()` (no cross-locking with each other
+     or with `TsEngineHost`'s transport). See Plan 1a Phase 4 for the
+     transactional check-and-insert pattern on `aliases` and the
+     `DiagnosticMessage::warning` push pattern on `diagnostics`.
   4. Scan project extensions (`ctx.extensions`) for engine contributions
      (`contributes.engines`).
   5. For each `EngineContribution::External`, create a `TsEngine`
@@ -403,6 +420,12 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
      share the same registry instance.) The `Arc<TsEngineHost>` lives
      inside the registry's `TsEngine` instances; the `EngineRegistry`
      value itself is the shared root.
+  10. **Drain `registry.diagnostics`** and forward to the pipeline
+      observer (whatever channel q2 uses to surface project-init
+      diagnostics — same channel `store_html_dependencies` uses for its
+      file-read warnings). At this point all hint-validation errors,
+      name-collision warnings, and missing-hints notes accumulated
+      during steps 5–8 reach the user.
 
   **Per-file threading.** `StageContext` gains
   `pub registry: Arc<EngineRegistry>` and is populated when the
@@ -421,6 +444,32 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   reachable for both flows without `ProjectPipeline` having to be
   the only constructor. Single-doc renders go through
   `DefaultProjectType` and pick up the registry the same way.
+
+- [ ] **Wire `ProjectContext` shutdown of the engine subsystem.**
+  `ProjectContext::Drop` (or its explicit teardown method, depending
+  on q2's existing context-lifecycle convention — check
+  `crates/quarto-core/src/project/`) calls
+  `registry.shutdown_all()`, which iterates the unique
+  `Arc<TsEngineHost>` clones held by `TsEngine` instances and calls
+  `host.shutdown()` on each. `host.shutdown()` is idempotent; calling
+  it on a never-spawned host is a no-op. Errors during shutdown are
+  logged at WARN (Drop can't propagate `Result`); the subprocess's
+  stderr-reader thread terminates on EOF as part of process exit.
+  The `Arc<TsEngineHost>` lifetime root is `EngineRegistry`, so the
+  last `TsEngine` to drop releases the final reference; explicit
+  `shutdown_all` is for graceful teardown ordering, not for
+  reference-counting correctness.
+
+- [ ] **`StageContext` plumbing for `BinaryDependencies`.** The
+  `EngineHostContext` built in step 1 of registry construction reads
+  `BinaryDependencies.pandoc` for `pandoc_path`. Today
+  `BinaryDependencies` is constructed in
+  `crates/quarto-core/src/render.rs:53-60` per render and is not on any
+  shared context. Move (or alias) it onto `ProjectContext` alongside
+  `registry`, so both registry construction (step 1) and any future
+  stage that needs binary discovery (sass, esbuild, typst) can read
+  from one source. Single-doc renders constructing
+  `DefaultProjectType` follow the same pattern.
 
 - [ ] **Add `claimed_engine_name: Option<String>` to `StageContext`.**
   Set by the pre-parse stage (below) when an engine claims a file via `claimsFile`.
@@ -462,7 +511,16 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
 - [ ] **Create `EngineClaimsFileStage`** — a new `LoadedSource → LoadedSource` pipeline
   stage inserted before `ParseDocumentStage` in `build_html_pipeline_stages()`.
   This stage:
-  1. Gets the file extension from `LoadedSource.path`.
+  1. Gets the file extension from `LoadedSource.path`. **Normalize
+     the path** to absolute + lexically normalized (no symlink
+     resolution) before any engine call — matches Plan 1a's "Path
+     conventions on the wire" appendix. For TS engines this is
+     redundant (TsEngine re-normalizes at the protocol boundary), but
+     for built-in engines that grow `claims_file` overrides later
+     (Plan 1c "Future Work" section), and for any path-equality
+     comparisons in `claims_file_cache`, normalization here keeps the
+     stage's behavior consistent regardless of how the path entered
+     the pipeline.
   2. For each engine in `ctx.registry` (in order), calls `claims_file(file, ext)`.
      For TS engines, the static-hint pre-filter in `TsEngine::claims_file`
      short-circuits engines whose hints don't match the extension — no

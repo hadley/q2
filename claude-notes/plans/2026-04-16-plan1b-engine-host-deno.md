@@ -18,12 +18,18 @@ receives JSON protocol messages on stdin, dispatches to a loaded engine
 module, and writes typed responses to stdout. This is the counterpart to
 Plan 1a's Rust-side subprocess manager.
 
-**Build model:** Following the existing `quarto-system-runtime` pattern (see `crates/quarto-system-runtime/js/`):
+**Build model:**
 1. Source lives in `ts-packages/quarto-engine-host-deno/src/`
-2. **esbuild** bundles it into a single `dist/engine-host-deno.js` (checked into git)
+2. **esbuild** bundles it into a single `dist/engine-host-deno.js`. The
+   `dist/` directory is gitignored — build artifacts are not committed
+   in this repo. Fresh clones produce the file via `npm run build`.
 3. Rust embeds it via `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
    in `ts_process.rs` (behind `#[cfg(not(target_arch = "wasm32"))]` with the rest of the module).
    Path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s to reach the repo root.
+   **Plan 1b owns this `include_str!`.** Plan 1a ships
+   `bundle_source()` as a `NotSupported` stub; Plan 1b replaces the body
+   with the real `include_str!` along with shipping the build that
+   produces the file.
 4. At runtime, writes the embedded JS to a temp file and runs `deno run --allow-all <tempfile>`
 5. Only developers editing the TS harness need to rebuild (via `npm run build` in the package)
 
@@ -55,6 +61,16 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
 - [ ] Add `@quarto/api` and `@quarto/types` as dependencies. At this point
     in the sequence, `@quarto/api` may still be a skeleton (Plan 2A) with
     stubs for most namespaces — that's fine; see Phase 3.
+
+    **Format-key partition lists.** The harness imports
+    `kExecuteDefaultsKeys`, `kRenderDefaultsKeys`, `kPandocDefaultsKeys`,
+    `kIdentifierDefaultsKeys` from `~/src/quarto-cli/src/config/constants.ts`
+    (Q1's quarto-cli source). These lists are NOT in the `@quarto/types`
+    package — earlier drafts of the grand plan misidentified the path.
+    The harness uses them to partition `TsFormatInfo.metadata` into
+    Q1's nested `Format` shape (`format.execute`, `format.render`,
+    `format.pandoc`, `format.metadata`). When syncing from Q1, vendor
+    these constants alongside the rest of the Q1 types Plan 1b consumes.
 
 ### Phase 2: `host.ts` main loop
 
@@ -192,6 +208,43 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
          hasn't landed at the time Plan 1b is implemented, ship the
          lists inline in the harness as a temporary measure with a TODO
          pointing to Plan 2's eventual home.
+       Construct the remaining Q1 `ExecuteOptions` fields from
+       `TsExecuteOptions` and the stashed `EngineHostContext`:
+       - `target` ← built per step 1 above.
+       - `format` ← built per step 2 above.
+       - `resourceDir` ← `EngineHostContext.resource_dir`.
+       - `tempDir` ← `TsExecuteOptions.temp_dir`.
+       - `libDir` ← `TsExecuteOptions.lib_dir`.
+       - `projectDir` ← `EngineHostContext.project_dir` (passes
+         through `Option`).
+       - `cwd` ← `TsExecuteOptions.cwd`.
+       - `params` ← `TsExecuteOptions.params` (`Option<Map>` →
+         JS object or undefined).
+       - `quiet` ← `TsExecuteOptions.quiet`.
+       - `handledLanguages` ← `TsExecuteOptions.handled_languages`.
+       - `dependencies: true` — set unconditionally. Q1's two
+         non-test callers (`render-files.ts:224`,
+         `jupyter-embed.ts:602`) always pass `true`; the `false`
+         branch is a Q1-internal optimization q2 has no caller for.
+         This forces Jupyter's `executeResultIncludes()` path
+         (immediate widget-deps materialization) instead of the
+         deferred `engineDependencies` map; the harness then
+         composes with Q1's `dependencies()` resolution per step 4.
+       - `project: ProjectContext` — synthesize a minimal Q1
+         `ProjectContext`-shaped record with **only the fields engines
+         actually read** (`isSingleFile` from
+         `EngineHostContext.is_single_file`; `temp` from a small
+         shim that wraps `TsExecuteOptions.temp_dir` with a
+         Q1-compatible `createFileFromString` helper). Other fields
+         on Q1's `ProjectContext` (notebookContext,
+         fileInformationCache, config, files) are not set —
+         engines that read them will get `undefined`, but the
+         engine-side audit confirmed no engine in Q1's tree reads
+         them in `execute()`. If a future Q1 sync brings in such a
+         reader, expand `EngineHostContext` and the synthesizer
+         together.
+       - `previewServer: false`, `output: undefined` — fields with
+         no q2 use case; pass safe defaults.
     3. Call `instance.execute(options)`, get back an `ExecuteResult` in
        Q1's shape.
     4. **If the result has `engineDependencies` and the engine implements
@@ -199,18 +252,38 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
        Pass the format and `lib_dir` (a `String` on the protocol — q2
        always provides one, see Plan 1a's `TsExecuteOptions`). The engine
        writes any required widget files to `lib_dir` and returns
-       resolved `PandocIncludes`-style data.
-    5. Translate the resolved deps into a q2-shaped
-       `htmlDependencies: Array<{name, stylesheets, scripts}>` array. Each
-       entry's `stylesheets` and `scripts` are absolute file paths
-       (already on disk).
-    6. Build `TsExecuteResult` with `htmlDependencies` populated; drop
-       `engineDependencies`, `preserve`, and `pandoc` (deferred).
-    7. Send `executeResult`.
+       `DependenciesResult { includes: PandocIncludes }` — Q1's
+       canonical shape (file paths to HTML wrapper files containing
+       `<script>` tags, inline registrations, etc.).
+    5. **Route Q1's `dependencies()` output to `TsExecuteResult.includes`,
+       NOT `htmlDependencies`.** The `DependenciesResult.includes`
+       (`inHeader` / `beforeBody` / `afterBody` file paths) merges into
+       the `executeResult.includes` field on the wire. Q1's deps shape
+       is HTML wrapper files containing inline scripts and CDN URLs;
+       converting that to Q2's `{ name, stylesheets, scripts }` is lossy
+       (the inline registrations would be dropped). The two dep
+       channels are disjoint — see Plan 1a's appendix "Two disjoint
+       dep channels" note. For Q1-shaped engines, `htmlDependencies` on
+       the wire is empty.
+    6. **`htmlDependencies` is populated separately**, only by engines
+       that opt into the Q2-native structured-deps registration API
+       (`quarto.htmlDependency({ name, stylesheets, scripts })`). The
+       harness accumulates registrations made during `instance.execute()`
+       (see the helper specification in Phase 3) and emits them on the
+       wire as `htmlDependencies`. Each entry's `stylesheets` and
+       `scripts` MUST be absolute paths to files already on disk; the
+       harness normalizes any relative paths against `TsExecuteOptions.lib_dir`
+       before serializing.
+    7. Build `TsExecuteResult` with `includes` (from Q1's `dependencies()`
+       resolution and any direct-includes the engine emitted) and
+       `htmlDependencies` (from `quarto.htmlDependency()` registrations).
+       Drop `engineDependencies`, `preserve`, `pandoc`, and
+       `needsPostprocess` (deferred — q2 has no postprocess stage).
+    8. Send `executeResult`.
 
     Engines that don't implement `dependencies()` but return
-    `engineDependencies` get a diagnostic on stderr and an empty
-    `htmlDependencies` array.
+    `engineDependencies` get a diagnostic on stderr; the data is
+    silently dropped.
 
 - [ ] **`target()` is harness-internal**, not a protocol message. Before
     calling `execute()`, the harness checks if the engine implements
@@ -351,6 +424,26 @@ not a Q1-style global. The contract:
     global available). Verify the failure mode is a clean load error,
     not silent corruption.
 
+- [ ] **Test: harness idempotency contract** (Plan 1a relies on this
+    so its Rust-side init can use naive `OnceLock`). Two `loadEngine`
+    messages for the same engine name with the same `enginePath`:
+    `import()` runs once, `engine.init?.()` is called once, both
+    responses carry identical `LoadEngineResult`. Two `launchEngine`
+    messages for the same already-loaded engine: `engine.launch()` is
+    invoked exactly once, both responses carry identical
+    `LaunchEngineResult`. Use a test engine that increments per-call
+    counters and exposes them via `quarto.console.error` for stderr
+    capture. This is **the** contract test that backs Plan 1a's
+    "Race-free init via harness idempotency" reasoning; if it
+    regresses, Plan 1a's `OnceLock`-based approach becomes unsound.
+
+- [ ] **Test: harness `htmlDependency()` accumulator.** A test engine
+    calls `quarto.htmlDependency({ name, stylesheets, scripts })`
+    inside `execute()`; verify the registration appears in the response's
+    `htmlDependencies` array, with relative paths resolved against
+    `lib_dir`. Calling outside `execute()` (e.g., inside `init()` or
+    `claimsLanguage`) throws a method-named error.
+
 ### Phase 3: Supporting modules
 
 - [ ] Create `src/deno-host.ts` — the `PlatformHost` implementation used by
@@ -395,6 +488,37 @@ not a Q1-style global. The contract:
     surface (Q1 compat); their implementations will later both pull from
     `@quarto/api/text`.
 
+- [ ] **Add `quarto.htmlDependency()` engine-author helper.** Q2-native
+    structured-deps registration API, the engine-side counterpart to
+    `TsExecuteResult.htmlDependencies`. Signature:
+    ```typescript
+    quarto.htmlDependency({
+      name: string,
+      stylesheets?: string[],   // absolute or relative paths to CSS files
+      scripts?: string[],       // absolute or relative paths to JS files
+    }): void;
+    ```
+    Behavior:
+    - Implementation captures the registration into the per-`Execute`
+      accumulator on `HostState` (cleared at the start of each `Execute`
+      message dispatch, drained when assembling the response).
+    - Relative paths in `stylesheets` / `scripts` are normalized against
+      `TsExecuteOptions.lib_dir` before the harness emits them on the
+      wire (Plan 1a's path contract: absolute, on-disk).
+    - Calling outside an `execute()` context (e.g., during `init()` or
+      `claimsLanguage`) is a programming error; throw with a clear
+      method-named message. This is consistent with the gated-namespace
+      pattern.
+    - Plan 1a's q2-side `store_html_dependencies` dedupes by `name`
+      (first-wins) with a `DiagnosticMessage::warning` on duplicate, so
+      engine authors can rely on idempotent registration without tracking
+      what's already been added by other engines.
+    - This helper is the only sanctioned route to populate
+      `executeResult.htmlDependencies`. Q1's `engine.dependencies(...)`
+      output goes to `executeResult.includes` (see Phase 2's
+      execute-dispatch flow); the harness MUST NOT auto-translate Q1
+      deps into `htmlDependencies`.
+
 - [ ] Create `src/mapped-source.ts` — MappedString rehydration from
     `TsSourceMapEntry[]`. This is the q2-specific piece (not in `@quarto/api`
     itself) because the `source_map` crosses the protocol boundary as data
@@ -411,7 +535,15 @@ not a Q1-style global. The contract:
   **Deno-side reconstruction:**
     1. For each unique file in `source_map`, lazily read the file via
        `denoHost.fs.readTextFileSync` and create a base `MappedString` with
-       `.fileName` set. The base-per-file cache is **scoped to a single
+       `.fileName` set. **Tolerate `ENOENT` (and other I/O errors)
+       gracefully** — files may not exist on disk (in-memory-only
+       sources registered via `SourceContext::add_file(path, Some(content))`,
+       deleted-since-execution files). On read failure, treat the
+       affected piece as unmappable (same behavior as the empty-file
+       sentinel below): `.map(index)` returns the synthetic position,
+       no exception thrown. Log the read failure once per file at
+       `[INFO]` via stderr; engines should not see surprises from the
+       protocol layer. The base-per-file cache is **scoped to a single
        rehydration call** — built when rehydration starts, used to share
        `MappedString` identity among pieces of that one source map, then
        discarded. No cross-message caching: files may have changed between
@@ -420,13 +552,20 @@ not a Q1-style global. The contract:
        entries to find which piece contains the index, computes the offset
        in the original file (`piece.fileOffset + (index - piece.start)`),
        and returns `{ index: offset, originalString: baseForFile }`.
-    3. For `closest=true` on an unmappable range (empty file sentinel),
-       scan to the nearest entry with a valid file mapping.
+    3. For `closest=true` on an unmappable range (empty file sentinel
+       OR file that failed to read), scan to the nearest entry with a
+       valid file mapping.
     4. `splitLines` and `indexToLineCol` are pure TS utilities that
        operate on this MappedString — no special protocol support needed.
     5. This gives character-level accuracy — engines like Julia that
        call `line.map(0, true)` in `buildSourceRanges()` get correct
        original file + position, even through include boundaries.
+
+  **Path conventions on the wire** (Plan 1a appendix, "Path conventions on
+  the wire"). All `file` strings in `TsSourceMapEntry` are absolute and
+  lexically normalized (no symlink resolution). The harness can rely on
+  string equality between two paths referring to the same file; no
+  re-canonicalization needed on receipt.
 
 - [ ] **MappedString serialization for `markdownForFile` (Deno → Rust):**
     When an engine converts a non-QMD file to QMD via `markdownForFile`, the
@@ -463,9 +602,31 @@ not a Q1-style global. The contract:
 
 ### Phase 4: Bundle + CI
 
-- [ ] Build the bundle with `npm run build` and check `dist/engine-host-deno.js` into git.
-- [ ] Add a CI check (or xtask lint) that verifies the checked-in bundle is up
-    to date with the sources.
+- [ ] Build the bundle with `npm run build`. The `dist/` directory is
+    gitignored — build artifacts are not committed in this repo. Fresh
+    clones produce the file via the build step (which is part of
+    `cargo xtask verify` and CI).
+- [ ] **Replace Plan 1a's `bundle_source()` stub with the real `include_str!`.**
+    Plan 1a ships:
+    ```rust
+    fn bundle_source() -> Result<&'static str, ExecutionError> {
+        Err(ExecutionError::not_supported(
+            "@quarto/engine-host-deno bundle not yet available (Plan 1b)",
+        ))
+    }
+    ```
+    Plan 1b replaces the body with:
+    ```rust
+    fn bundle_source() -> Result<&'static str, ExecutionError> {
+        Ok(include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js"))
+    }
+    ```
+    Same source-file location, same gating, no other Rust changes.
+- [ ] Add a CI step (or xtask) that runs `npm run build` before
+    `cargo build`, so the `dist/engine-host-deno.js` exists by the time
+    `include_str!` resolves. The build is hermetic (no network, single
+    `npm run build` invocation); existing `cargo xtask verify` already
+    runs hub-client builds and is the natural integration point.
 
 ## Design Notes
 
@@ -513,8 +674,8 @@ The engine-host-deno harness is bundled into a single `.js` file using **esbuild
 
 **Build pipeline:**
 1. `ts-packages/quarto-engine-host-deno/esbuild.config.mjs` bundles `src/host.ts` → `dist/engine-host-deno.js`
-2. The bundle is checked into git (like `quarto-system-runtime/js/dist/ejs-bundle.js`)
-3. `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary (path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s reach the repo root)
+2. The `dist/` directory is gitignored — build artifacts are not committed in this repo. Fresh clones produce the file via `npm run build` (run by `cargo xtask verify` and CI before the Rust build).
+3. `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary (path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s reach the repo root). Plan 1b replaces Plan 1a's `NotSupported` stub for `bundle_source()` with this `include_str!`.
 4. At runtime, write the embedded string to a temp file, run `deno run --allow-all <tempfile>`
 
 **Subprocess lifetime.** The bundle is loaded once per `TsEngineHost`
@@ -628,5 +789,16 @@ documentation is intentionally deferred.
   state-machine QuartoAPI, with namespaces wired (real implementations
   in Plans 2 and 3, stubs that throw "not yet implemented" otherwise)
 - [ ] Bundle builds cleanly with `npm run build`, produces
-  `dist/engine-host-deno.js`, and the bundle is checked into git
-- [ ] CI check verifies the checked-in bundle is up to date
+  `dist/engine-host-deno.js` (gitignored — build artifact, not
+  committed)
+- [ ] Plan 1a's `bundle_source()` stub is replaced with the real
+  `include_str!`; `cargo build` succeeds after `npm run build`
+- [ ] `cargo xtask verify` (and CI) runs `npm run build` before the
+  Rust build so the bundle exists when `include_str!` resolves
+- [ ] Harness idempotency contract test passes (`loadEngine` /
+  `launchEngine` repeats are no-ops; backs Plan 1a's naive-OnceLock
+  reasoning)
+- [ ] `quarto.htmlDependency()` engine-author helper accumulates
+  registrations during `execute()` and emits them as
+  `executeResult.htmlDependencies`; relative paths normalize against
+  `lib_dir`
