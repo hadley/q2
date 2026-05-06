@@ -324,6 +324,12 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
   }
   impl EngineTransport for StdioTransport { /* JSON lines over stdio */ }
   ```
+  Spawn the child with `kill_on_drop(true)` (matching the convention
+  at `crates/quarto-core/src/engine/jupyter/daemon.rs:146`) so a panic
+  or forgotten explicit shutdown doesn't leak the subprocess. The
+  primary teardown path is still the explicit `shutdown()` method
+  called by the orchestrator at end-of-render; `kill_on_drop` is a
+  belt-and-suspenders backup, not the main mechanism.
 
 - [ ] Create `TsEngineHost` — the shared subprocess manager:
   ```rust
@@ -677,13 +683,8 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
       // without this cache, project scans re-read the same files for
       // every (file, engine) pair.
       // Cache key is the canonical path; the ext argument is derived
-      // from the path so it isn't part of the key.
-      // Watch/preview caveat: when `ProjectContext` persists across
-      // rebuilds (single-page reload after edit), file content can
-      // change between renders but the cache will not invalidate.
-      // Today's behavior is "stale cache survives the rebuild";
-      // revisit when q2 grows watch-mode lifecycle hooks. See the
-      // cache-lifetime note further below.
+      // from the path so it isn't part of the key. Lifetime is one
+      // project render (q2's pipeline is stateless across renders).
       claims_file_cache: Mutex<HashMap<PathBuf, bool>>,
       // Static hints from _extension.yml (see Plan 1c).
       // None: not declared by the extension author.
@@ -717,13 +718,18 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     Engine-cost (Julia: 5+s). Required before any instance method.
   - `name()` and `is_available()` are local-only — never touch the
     subprocess.
-  Shutdown is on `TsEngineHost`, not per-engine. The `Arc<EngineRegistry>`
-  lives on `ProjectContext` (see Plan 1c Phase 2) and is the lifetime
-  root for all `Arc<TsEngineHost>` clones; when `ProjectContext` drops
-  at the end of a render, the last `Arc<TsEngineHost>` drop triggers
-  `shutdown()`. Drop ordering: `ProjectContext::Drop` calls
-  `registry.shutdown_all()` → calls `host.shutdown()?` → log-on-error
-  (Drop can't propagate `Result`).
+  Shutdown is on `TsEngineHost`, not per-engine, and is **explicit** —
+  matching q2's existing convention (e.g., `JupyterDaemon::shutdown_all`
+  at `crates/quarto-core/src/engine/jupyter/daemon.rs:272-279` is an
+  explicit method, not a `Drop`). The orchestrator calls
+  `registry.shutdown_all()` at end-of-render (Plan 1c owns this site)
+  before `ProjectContext` drops. `registry.shutdown_all()` iterates the
+  unique `Arc<TsEngineHost>` clones held by `TsEngine` instances and
+  calls `host.shutdown()?` on each; errors are surfaced through the
+  caller's `Result`. As a backstop against panic/unexpected drop, the
+  child process spawned by `StdioTransport` is configured with
+  `kill_on_drop(true)` so a forgotten explicit shutdown still reaps
+  the subprocess.
 
 - [ ] **Race-free init via harness idempotency.** `ensure_loaded` and
   `ensure_launched` use naive `OnceLock<T>` (read `get()`, send the
@@ -843,21 +849,13 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
     percent-script markers); the cache reduces that to N×M results
     but ≤M file reads per engine. The cache assumes the file's
     content does not change *during* the render — a reasonable
-    invariant since q2 reads inputs once at pipeline entry.
-
-    **Watch/preview caveat.** When `ProjectContext` persists across
-    rebuilds (e.g., a watch-mode preview server reusing the same
-    context for incremental rerenders), file content can change
-    between renders but the cache will not invalidate. Today's
-    behavior is "stale cache survives the rebuild." Acceptable for
-    Plan 1a's scope — engines that key on file content
-    (Julia checking for percent-script markers) are unlikely to see
-    the markers added/removed mid-session. Revisit when q2 grows
-    explicit watch-mode lifecycle hooks; the right fix is probably
-    a `clear_caches()` call invoked between rebuilds, not mtime/
-    hash invalidation. Engine-content-aware caching across renders
-    is otherwise out of scope (the Phase-8 profile cache does this
-    for `DocumentProfile`, not for engine claims).
+    invariant since q2 reads inputs once at pipeline entry. q2's
+    render pipeline is currently stateless across renders (each
+    render builds a fresh `ProjectContext`), so cross-render cache
+    staleness is not a concern; if a future architecture reuses
+    `ProjectContext` across renders (e.g., a long-running preview
+    server), that plan revisits cache invalidation. Engine-content-aware
+    caching across renders is otherwise out of scope.
 
   **Hint validation at load time:** when `LoadEngine` returns
   `discovery.valid_extensions`, validate that any non-empty

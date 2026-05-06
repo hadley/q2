@@ -420,12 +420,17 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
      share the same registry instance.) The `Arc<TsEngineHost>` lives
      inside the registry's `TsEngine` instances; the `EngineRegistry`
      value itself is the shared root.
-  10. **Drain `registry.diagnostics`** and forward to the pipeline
-      observer (whatever channel q2 uses to surface project-init
-      diagnostics — same channel `store_html_dependencies` uses for its
-      file-read warnings). At this point all hint-validation errors,
-      name-collision warnings, and missing-hints notes accumulated
-      during steps 5–8 reach the user.
+  10. **Drain `registry.diagnostics`** and emit directly to the
+      user-facing diagnostic sink. q2's per-document
+      `StageContext.diagnostics` aggregator (`stage/context.rs:84`)
+      collects execution-time diagnostics and forwards them via
+      `RenderOutput.diagnostics`; init-time diagnostics from registry
+      construction don't pass through that aggregator because they're
+      project-scoped, not per-document. The orchestrator emits them
+      directly — same destination as `RenderOutput.diagnostics` but a
+      separate channel into the same sink. (Future plan: if a
+      cross-document project-render output type emerges, init-time
+      diagnostics could be folded in there. Out of scope.)
 
   **Per-file threading.** `StageContext` gains
   `pub registry: Arc<EngineRegistry>` and is populated when the
@@ -445,20 +450,22 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   the only constructor. Single-doc renders go through
   `DefaultProjectType` and pick up the registry the same way.
 
-- [ ] **Wire `ProjectContext` shutdown of the engine subsystem.**
-  `ProjectContext::Drop` (or its explicit teardown method, depending
-  on q2's existing context-lifecycle convention — check
-  `crates/quarto-core/src/project/`) calls
-  `registry.shutdown_all()`, which iterates the unique
-  `Arc<TsEngineHost>` clones held by `TsEngine` instances and calls
-  `host.shutdown()` on each. `host.shutdown()` is idempotent; calling
-  it on a never-spawned host is a no-op. Errors during shutdown are
-  logged at WARN (Drop can't propagate `Result`); the subprocess's
-  stderr-reader thread terminates on EOF as part of process exit.
-  The `Arc<TsEngineHost>` lifetime root is `EngineRegistry`, so the
-  last `TsEngine` to drop releases the final reference; explicit
-  `shutdown_all` is for graceful teardown ordering, not for
-  reference-counting correctness.
+- [ ] **Wire orchestrator-driven shutdown of the engine subsystem.**
+  q2's convention is **explicit shutdown methods, not Drop** (see
+  `JupyterDaemon::shutdown_all` at
+  `crates/quarto-core/src/engine/jupyter/daemon.rs:272-279`;
+  `ProjectContext` does not have a `Drop` impl today). The
+  orchestrator (the same code path that drops `ProjectContext` at
+  end-of-render) explicitly calls `registry.shutdown_all()` before
+  letting the context drop. `registry.shutdown_all()` iterates the
+  unique `Arc<TsEngineHost>` clones held by `TsEngine` instances and
+  calls `host.shutdown()` on each. `host.shutdown()` is idempotent;
+  calling it on a never-spawned host is a no-op. Errors are propagated
+  via `Result` to the caller (which can log at WARN and continue with
+  teardown — failure to shut down cleanly is not fatal because
+  `kill_on_drop(true)` on the child process reaps the subprocess
+  unconditionally). The subprocess's stderr-reader thread terminates
+  on EOF as part of process exit.
 
 - [ ] **`StageContext` plumbing for `BinaryDependencies`.** The
   `EngineHostContext` built in step 1 of registry construction reads
