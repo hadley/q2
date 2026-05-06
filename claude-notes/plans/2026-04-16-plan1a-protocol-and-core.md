@@ -387,24 +387,19 @@ Spawn and manage the shared Deno subprocess that hosts all TS engine extensions.
   `ProjectContext` with a custom registry; see Plan 1c Phase 2 for
   the migration details.
 
-- [ ] **Bundle source is deferred to Plan 1b.** Plan 1a does NOT
-    `include_str!` anything from `ts-packages/`. Instead, `ts_process.rs`
-    declares a function:
-    ```rust
-    fn bundle_source() -> Result<&'static str, ExecutionError> {
-        Err(ExecutionError::not_supported(
-            "@quarto/engine-host-deno bundle not yet available (Plan 1b)",
-        ))
-    }
-    ```
-    `TsEngineHost::ensure_started` calls `bundle_source()?` to obtain the
-    JS to write to a temp file. Plan 1b replaces the body with
-    `Ok(include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js"))`
-    along with shipping the `npm run build` that produces the file. The
-    `dist/` directory stays gitignored; Plan 1a does not touch it.
-    Plan 1a's tests use `MockTransport` (Phase 4), so they never reach
-    the bundle path; production-equivalent end-to-end coverage lives in
-    Plan 1c's echo-engine test.
+- [ ] **Ship the placeholder bundle file** at
+    `ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js`. Plan 1a
+    creates this file (and the parent directories) with the placeholder
+    content shown in "Bundle embedding" below. Commit it to git so
+    `include_str!` succeeds in fresh clones. Plan 1b replaces the file
+    contents (not the path) with the real esbuild output. This follows
+    the existing repo convention for `include_str!`-embedded JS bundles
+    (see `crates/quarto-system-runtime/js/dist/ejs-bundle.js`): the
+    bundle is the q2 binary's *source*, just authored in TypeScript, so
+    it's versioned alongside the Rust code that depends on it. Avoids
+    introducing a build-ordering dependency between cargo and npm —
+    plain `cargo build` works on any checkout without `npm run build`
+    having run first.
 - [ ] **Add `quarto_util::quarto_runtime_dir() -> std::io::Result<PathBuf>`**.
     Cross-platform via the `dirs` crate: prefer `dirs::runtime_dir()`
     (`$XDG_RUNTIME_DIR` on Linux), fall back to `dirs::cache_dir()` on
@@ -1176,40 +1171,55 @@ The harness does **not** override `console.*` or reassign `Deno.stdout`
 Plan 1b's "Stdout/stderr contract" design note for the engine-author-
 facing rules.
 
-### Bundle source — deferred to Plan 1b
+### Bundle embedding
 
-Plan 1a does **not** embed a harness bundle. `ts_process.rs` declares:
+The harness bundle is embedded in the q2 binary via
+`include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
+in `ts_process.rs`, gated behind `#[cfg(not(target_arch = "wasm32"))]`.
+The path uses four `..`s because `include_str!` resolves relative to the
+source file at `crates/quarto-core/src/engine/ts_process.rs`; four levels
+up reaches the repo root, where `ts-packages/` lives.
 
-```rust
-fn bundle_source() -> Result<&'static str, ExecutionError> {
-    Err(ExecutionError::not_supported(
-        "@quarto/engine-host-deno bundle not yet available (Plan 1b)",
-    ))
-}
+**Plan 1a ships a placeholder bundle file** — the path
+`ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js` must exist
+for `include_str!` to compile. Plan 1a creates this file with a single
+line of placeholder content:
+
+```javascript
+console.error("@quarto/engine-host-deno bundle is a placeholder. Run 'npm run build' in ts-packages/quarto-engine-host-deno to produce the real bundle (Plan 1b).");
+Deno.exit(1);
 ```
 
-`TsEngineHost::ensure_started` calls `bundle_source()?` to obtain the JS
-to write to a temp file and run with `deno run --allow-all <tempfile>`.
-Until Plan 1b lands, any production attempt to launch a TS engine fails
-with this clear error.
+The file goes in git so checkouts compile cleanly. Plan 1b replaces the
+content with the real esbuild output. The file path is permanent across
+both plans; only the bytes change.
 
-Plan 1b replaces the body with the real `include_str!`:
+**Why the bundle is committed.** This follows the established repo
+convention for `include_str!`-embedded JS bundles (see
+`crates/quarto-system-runtime/js/dist/ejs-bundle.js`). From the q2
+binary's perspective, the bundle is *source* — it's authored in
+TypeScript instead of Rust, but the q2 crate consumes it as an
+input, just as any Rust crate consumes its `.rs` files. Treating it
+as a versioned source artifact avoids introducing a build-ordering
+dependency between cargo and npm: plain `cargo build` works on any
+checkout, fresh clones included, without anyone having had to run
+`npm run build` first. The general "no committed artifacts" principle
+applies to *transient* build outputs (target/, node_modules/, generated
+docs) — bundles destined for `include_str!` are a recognized exception
+in this tree.
 
-```rust
-fn bundle_source() -> Result<&'static str, ExecutionError> {
-    Ok(include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js"))
-}
-```
+This separation lets Plan 1a land standalone — the Rust code compiles
+and Plan 1a's tests run against `MockTransport` (see Phase 4 testing
+items), not the embedded placeholder. Production use of TS engine
+extensions requires Plan 1b's bundle to have replaced the placeholder;
+until then, any attempt to actually launch a TS engine fails immediately
+with the placeholder's error message — clear, actionable.
 
-The path uses four `..`s because `include_str!` resolves relative to
-`crates/quarto-core/src/engine/ts_process.rs`; four levels up reaches the
-repo root, where `ts-packages/` lives. Plan 1b's `npm run build`
-produces the file; the `dist/` directory is gitignored (build artifact),
-so fresh clones produce it via the build step. Plan 1a's tests use
-`MockTransport` (see Phase 4 testing items) and never touch the bundle
-path. The bundle is expected to be 200–500 KB depending on
-`@quarto/api/jupyter` complexity (see Plan 1b's "Bundle size note" for
-details and possible future mitigations such as a cargo feature gate).
+At runtime (with the real bundle), the embedded string is written to a
+temp file and executed with `deno run --allow-all <tempfile>`. The real
+bundle is expected to be 200–500 KB depending on `@quarto/api/jupyter`
+complexity (see Plan 1b's "Bundle size note" for details and possible
+future mitigations such as a cargo feature gate).
 
 ## Success Criteria
 
@@ -1246,8 +1256,10 @@ details and possible future mitigations such as a cargo feature gate).
   transactional under a single `lock()`
 - [ ] `quarto_util::quarto_runtime_dir()` helper added; sourced into
   `EngineHostContext.runtime_dir`
-- [ ] Bundle source is `bundle_source() -> Err(NotSupported)` until
-  Plan 1b replaces the body with the real `include_str!`
+- [ ] Placeholder bundle committed at
+  `ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js` so
+  `include_str!` compiles on fresh clones; replaced by Plan 1b's
+  real esbuild output
 - [ ] Deno-not-installed case produces a clear error message
 - [ ] Timeouts and cancellation use SIGKILL directly (no cooperative
   cancel); cancellation token wires through to the same path

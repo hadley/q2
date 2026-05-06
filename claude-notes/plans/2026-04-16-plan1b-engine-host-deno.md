@@ -18,18 +18,13 @@ receives JSON protocol messages on stdin, dispatches to a loaded engine
 module, and writes typed responses to stdout. This is the counterpart to
 Plan 1a's Rust-side subprocess manager.
 
-**Build model:**
+**Build model:** Following the existing `quarto-system-runtime` pattern (see `crates/quarto-system-runtime/js/`):
 1. Source lives in `ts-packages/quarto-engine-host-deno/src/`
-2. **esbuild** bundles it into a single `dist/engine-host-deno.js`. The
-   `dist/` directory is gitignored — build artifacts are not committed
-   in this repo. Fresh clones produce the file via `npm run build`.
+2. **esbuild** bundles it into a single `dist/engine-host-deno.js` (checked into git)
 3. Rust embeds it via `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
    in `ts_process.rs` (behind `#[cfg(not(target_arch = "wasm32"))]` with the rest of the module).
    Path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s to reach the repo root.
-   **Plan 1b owns this `include_str!`.** Plan 1a ships
-   `bundle_source()` as a `NotSupported` stub; Plan 1b replaces the body
-   with the real `include_str!` along with shipping the build that
-   produces the file.
+   Plan 1a ships a placeholder file at this path so `include_str!` compiles cleanly on fresh clones; Plan 1b replaces the placeholder with the real esbuild output.
 4. At runtime, writes the embedded JS to a temp file and runs `deno run --allow-all <tempfile>`
 5. Only developers editing the TS harness need to rebuild (via `npm run build` in the package)
 
@@ -602,31 +597,19 @@ not a Q1-style global. The contract:
 
 ### Phase 4: Bundle + CI
 
-- [ ] Build the bundle with `npm run build`. The `dist/` directory is
-    gitignored — build artifacts are not committed in this repo. Fresh
-    clones produce the file via the build step (which is part of
-    `cargo xtask verify` and CI).
-- [ ] **Replace Plan 1a's `bundle_source()` stub with the real `include_str!`.**
-    Plan 1a ships:
-    ```rust
-    fn bundle_source() -> Result<&'static str, ExecutionError> {
-        Err(ExecutionError::not_supported(
-            "@quarto/engine-host-deno bundle not yet available (Plan 1b)",
-        ))
-    }
-    ```
-    Plan 1b replaces the body with:
-    ```rust
-    fn bundle_source() -> Result<&'static str, ExecutionError> {
-        Ok(include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js"))
-    }
-    ```
-    Same source-file location, same gating, no other Rust changes.
-- [ ] Add a CI step (or xtask) that runs `npm run build` before
-    `cargo build`, so the `dist/engine-host-deno.js` exists by the time
-    `include_str!` resolves. The build is hermetic (no network, single
-    `npm run build` invocation); existing `cargo xtask verify` already
-    runs hub-client builds and is the natural integration point.
+- [ ] Build the bundle with `npm run build` and check
+    `dist/engine-host-deno.js` into git. This replaces the placeholder
+    file Plan 1a committed at the same path. Following the precedent
+    set by `crates/quarto-system-runtime/js/dist/ejs-bundle.js`: the
+    bundle is the q2 binary's *source* (it's `include_str!`-embedded
+    into the Rust binary), so it's versioned alongside the Rust code
+    that consumes it. Avoids introducing a build-ordering dependency
+    between cargo and npm — plain `cargo build` works on any checkout.
+- [ ] Add a CI check (or xtask lint) that verifies the checked-in
+    bundle is up to date with the sources — i.e., that running
+    `npm run build` produces the same bytes as the committed file.
+    Catches the "developer edited TypeScript but forgot to rebuild
+    and commit" failure mode.
 
 ## Design Notes
 
@@ -674,8 +657,8 @@ The engine-host-deno harness is bundled into a single `.js` file using **esbuild
 
 **Build pipeline:**
 1. `ts-packages/quarto-engine-host-deno/esbuild.config.mjs` bundles `src/host.ts` → `dist/engine-host-deno.js`
-2. The `dist/` directory is gitignored — build artifacts are not committed in this repo. Fresh clones produce the file via `npm run build` (run by `cargo xtask verify` and CI before the Rust build).
-3. `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary (path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s reach the repo root). Plan 1b replaces Plan 1a's `NotSupported` stub for `bundle_source()` with this `include_str!`.
+2. The bundle is checked into git (like `quarto-system-runtime/js/dist/ejs-bundle.js`). Plan 1a ships the path with placeholder content so `include_str!` compiles cleanly; Plan 1b replaces the placeholder with the real esbuild output. The bundle is treated as a versioned source artifact — q2's Rust crate `include_str!`-embeds it, so from cargo's perspective it's just another input file like any `.rs` source.
+3. `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary (path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s reach the repo root)
 4. At runtime, write the embedded string to a temp file, run `deno run --allow-all <tempfile>`
 
 **Subprocess lifetime.** The bundle is loaded once per `TsEngineHost`
@@ -789,12 +772,11 @@ documentation is intentionally deferred.
   state-machine QuartoAPI, with namespaces wired (real implementations
   in Plans 2 and 3, stubs that throw "not yet implemented" otherwise)
 - [ ] Bundle builds cleanly with `npm run build`, produces
-  `dist/engine-host-deno.js` (gitignored — build artifact, not
-  committed)
-- [ ] Plan 1a's `bundle_source()` stub is replaced with the real
-  `include_str!`; `cargo build` succeeds after `npm run build`
-- [ ] `cargo xtask verify` (and CI) runs `npm run build` before the
-  Rust build so the bundle exists when `include_str!` resolves
+  `dist/engine-host-deno.js`, and the rebuilt bundle is committed to
+  git (replacing Plan 1a's placeholder)
+- [ ] CI check verifies the checked-in bundle matches what
+  `npm run build` produces — catches "edited TS but didn't rebuild"
+  drift
 - [ ] Harness idempotency contract test passes (`loadEngine` /
   `launchEngine` repeats are no-ops; backs Plan 1a's naive-OnceLock
   reasoning)
