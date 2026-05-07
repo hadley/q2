@@ -72,7 +72,7 @@ filter-aware notebook conversion folds into `markdown_for_file`. See
   reads files via Deno) and translates `TsMappedStringWithMap` (with its
   `source_map` field) into a `SourceInfo::Concat` at the boundary. The
   separate "filename for attribution" channel that the protocol carries
-  (`TsMappedString.file_name`) is collapsed into `SourceInfo` — q2-native
+  (`TsMappedStringWithMap.file_name`) is collapsed into `SourceInfo` — q2-native
   callers don't need a separate filename string when SourceInfo already
   carries provenance.
 
@@ -205,8 +205,11 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
       /// When `false`, the first `LoadEngine` records the runtime
       /// name in the registry's alias map.
       name_declared: bool,
-      bundle_path: PathBuf,             // Path to the bundled .js file
-      host: Arc<TsEngineHost>,          // Shared subprocess (from EngineRegistry)
+      host: Arc<TsEngineHost>,          // Shared subprocess (from EngineRegistry).
+                                        // Bundle is embedded in the q2 binary
+                                        // via include_str! (plan1a-host's
+                                        // "Bundle embedding" design note);
+                                        // TsEngine doesn't carry a bundle path.
       // Two-step init state machine.
       // None: not yet loaded. Some: module loaded, discovery available.
       discovery: OnceLock<LoadEngineResult>,
@@ -317,7 +320,9 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
 
   **Existing trait methods:**
   - `name()` → `self.name` (no subprocess call)
-  - `is_available()` → check Deno in PATH + bundle file exists (no subprocess call)
+  - `is_available()` → check Deno in PATH (no subprocess call). The
+    bundle is embedded via `include_str!` and always present at runtime
+    — no file-existence check needed.
   - `can_freeze()` → if launched, `self.instance.get().can_freeze`; if not,
     conservative `false` (no subprocess call to find out)
   - `execute(input, ctx)` → `ensure_launched`, build `TsExecuteOptions` from
