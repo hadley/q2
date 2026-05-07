@@ -388,20 +388,12 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
      by the first protocol round-trip) is what actually launches Deno.
   3. Start with `EngineRegistry::new()` (built-in engines: knitr,
      jupyter, markdown — registered in that order to match Q1's
-     tie-break order in engine.ts:49–53). The struct has three
-     mutex-protected fields beyond the immutable `engines` map:
-     ```rust
-     pub struct EngineRegistry {
-         engines:     HashMap<String, Arc<dyn ExecutionEngine>>,  // immutable post-construction
-         aliases:     Mutex<HashMap<String, ExtensionId>>,        // runtime_name → extension_id
-         diagnostics: Mutex<Vec<DiagnosticMessage>>,              // hint-validation, name-collision warnings
-     }
-     ```
-     `aliases` and `diagnostics` are empty at construction; both are
-     mutated under their own `lock()` (no cross-locking with each other
-     or with `TsEngineHost`'s transport). See plan1a-engine for the
-     transactional check-and-insert pattern on `aliases` and the
-     `DiagnosticMessage::warning` push pattern on `diagnostics`.
+     tie-break order in engine.ts:49–53). The registry struct shape
+     (the immutable `engines` map plus `aliases` and `diagnostics`
+     mutex-protected fields) is defined in plan1a-engine alongside
+     the code that mutates the fields; `EngineRegistry::new()`
+     constructs an instance with empty `aliases` and `diagnostics`
+     vectors, ready for population in steps 5–10.
   4. Scan project extensions (`ctx.extensions`) for engine contributions
      (`contributes.engines`).
   5. For each `EngineContribution::External`, create a `TsEngine`

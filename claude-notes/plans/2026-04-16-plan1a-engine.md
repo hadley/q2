@@ -413,8 +413,12 @@ The Rust struct that implements `ExecutionEngine` by delegating to the shared su
   to the pipeline observer. `tracing::warn!` is reserved for operator
   logging.
 
-  **Registry state added by Plan 1a.** The `EngineRegistry` carries two
-  mutex-protected maps in addition to its immutable `engines` map:
+  **`EngineRegistry` struct definition.** plan1a-engine owns the
+  registry's struct shape because plan1a-engine is what mutates the
+  fields (alias insertion under `LoadEngine`, diagnostic pushes during
+  hint validation). Plan 1c constructs an instance with
+  `EngineRegistry::new()` and populates it; this is the canonical
+  definition.
   ```rust
   pub struct EngineRegistry {
       engines:     HashMap<String, Arc<dyn ExecutionEngine>>,        // immutable post-construction
