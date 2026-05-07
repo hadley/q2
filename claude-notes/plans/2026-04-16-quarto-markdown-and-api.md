@@ -10,7 +10,7 @@
 Create the `@quarto/api` TypeScript package and populate the `text/`,
 `markdown/`, `format/`, `path/`, `system/`, `console/`, and `crypto/`
 subpaths. Flesh out the QuartoAPI assembly in `@quarto/engine-host-deno` that
-Plan 1a stubbed.
+Plan 1b stubbed.
 
 This plan covers everything in the QuartoAPI surface except `quarto.jupyter`
 (which lives under `@quarto/api/jupyter` and is the subject of Plan 3).
@@ -40,7 +40,7 @@ One `package.json`, one version, one dep list, `exports` map for targeted import
 `@quarto/api` must run in two environments without modification:
 
 1. **Deno subprocess** (`@quarto/engine-host-deno`) — the harness built in
-   Plan 1a. Has full Deno APIs.
+   Plan 1b. Has full Deno APIs.
 2. **q2's WASM runtime in hub-client** (future, not in this plan) — file I/O
    goes through q2's VFS (`vfsReadFile`, `vfsAddFile`, …), no subprocesses,
    no `Deno` global.
@@ -268,7 +268,7 @@ one base `MappedString` object. See Plan 1b for the algorithm.
 ### Phase 2C: Remaining @quarto/api submodules + engine-host wiring
 
 Populate the remaining `@quarto/api` submodules, then flesh out the stub
-`quarto-api.ts` in `@quarto/engine-host-deno` that Plan 1a created.
+`quarto-api.ts` in `@quarto/engine-host-deno` that Plan 1b created.
 
 **Construction model** — no registry pattern, and I/O runs through a
 `PlatformHost` plugged in by the consumer:

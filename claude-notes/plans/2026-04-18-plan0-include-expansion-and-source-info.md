@@ -499,8 +499,8 @@ original source?"
 
 The protocol naturally uses the SourceInfo representation (byte-range
 pieces), and the engine-host harness reconstructs a MappedString from it.
-See Plan 1a Phase 1 (`TsSourceMapEntry`) and Phase 5 (MappedString
-reconstruction) for the crossing.
+See plan1a-protocol (`TsSourceMapEntry`) and Plan 1b's Phase 3
+(MappedString reconstruction) for the crossing.
 
 ### Percent scripts: engine-side, not q2-side
 

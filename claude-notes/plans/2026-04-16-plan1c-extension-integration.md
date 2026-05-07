@@ -1,9 +1,9 @@
 # Plan 1c: Extension Integration & End-to-End
 
 **Grand plan:** [2026-04-16-ts-engine-extensions-subprocess.md](2026-04-16-ts-engine-extensions-subprocess.md)
-**Depends on:** Plan 1a (Rust core: protocol, subprocess, trait, `TsEngine`)
+**Depends on:** plan1a-protocol, plan1a-host, plan1a-engine (Rust core: protocol, subprocess, trait, `TsEngine`)
 and Plan 1b (Deno harness: `@quarto/engine-host-deno`). Phases 1-2 of this
-plan could technically start from Plan 1a alone (no subprocesses spawned),
+plan could technically start from the plan1a sub-plans alone (no subprocesses spawned),
 but Phase 3 (echo engine E2E test) requires both.
 **Blocks:** Plan 4 (Julia Validation)
 **Estimated sessions:** 1-2
@@ -378,7 +378,7 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
 
   1. **Build the static `EngineHostContext`** from project sources:
      `project_dir`, `is_single_file`, `resource_dir`, `runtime_dir`
-     (via `quarto_util::quarto_runtime_dir()` — Plan 1a Phase 2),
+     (via `quarto_util::quarto_runtime_dir()` — plan1a-host),
      `pandoc_path: Option<String>` (from `BinaryDependencies.pandoc`,
      stringified if `Some`), `is_interactive_session`, `running_in_ci`,
      `quarto_version` (`env!("CARGO_PKG_VERSION")`).
@@ -399,7 +399,7 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
      ```
      `aliases` and `diagnostics` are empty at construction; both are
      mutated under their own `lock()` (no cross-locking with each other
-     or with `TsEngineHost`'s transport). See Plan 1a Phase 4 for the
+     or with `TsEngineHost`'s transport). See plan1a-engine for the
      transactional check-and-insert pattern on `aliases` and the
      `DiagnosticMessage::warning` push pattern on `diagnostics`.
   4. Scan project extensions (`ctx.extensions`) for engine contributions
@@ -520,7 +520,7 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   This stage:
   1. Gets the file extension from `LoadedSource.path`. **Normalize
      the path** to absolute + lexically normalized (no symlink
-     resolution) before any engine call — matches Plan 1a's "Path
+     resolution) before any engine call — matches plan1a-protocol's "Path
      conventions on the wire" appendix. For TS engines this is
      redundant (TsEngine re-normalizes at the protocol boundary), but
      for built-in engines that grow `claims_file` overrides later
@@ -653,7 +653,7 @@ pipeline. For TS engines, this requires the Deno subprocess to be running
   Implementations may inspect file content (e.g., Julia engine reads the
   file to check for percent script `# %%` markers), but file contents
   don't change during a single render, so caching across the project
-  scan is safe. See Plan 1a Phase 4 for the `claims_file_cache` field
+  scan is safe. See plan1a-engine for the `claims_file_cache` field
   on `TsEngine` and its `ProjectContext`-scoped lifetime. **Cache
   `claimsLanguage` results** per engine per `(language, first_class)` pair.
 - [ ] When a document has an explicit `engine: julia` in YAML, skip discovery entirely
@@ -763,7 +763,7 @@ No `--import-map` flag needed at runtime.
 
 ### EngineHostContext field sources
 
-Plan 1a defines `EngineHostContext` (sent on every `LaunchEngine`) with
+plan1a-protocol defines `EngineHostContext` (sent on every `LaunchEngine`) with
 the fields below. Several aren't naturally available in q2 today; this
 table fixes their q2-side sources so `TsEngine::launch` is implementable.
 

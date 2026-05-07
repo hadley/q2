@@ -1,11 +1,11 @@
 # Plan 1b: @quarto/engine-host-deno (Deno harness)
 
 **Grand plan:** [2026-04-16-ts-engine-extensions-subprocess.md](2026-04-16-ts-engine-extensions-subprocess.md)
-**Depends on:** Plan 1a (Rust core: protocol types, `TsEngine`) — this
-plan needs the frozen JSON protocol schema from Plan 1a Phase 1. Strictly
-speaking, only the schema gates 1b; the rest of 1a (subprocess management,
-trait extensions, `TsEngine` struct) runs in parallel with 1b if two
-people are working.
+**Depends on:** plan1a-protocol (Rust core: protocol types) — this
+plan needs the frozen JSON protocol schema. Strictly speaking, only
+the schema gates 1b; plan1a-host (subprocess management) and
+plan1a-engine (trait extensions, `TsEngine` struct) run in parallel
+with 1b if two people are working.
 **Blocks:** Plan 1c (extension integration + E2E echo test), Plan 2 Phase 2C
 (wire QuartoAPI namespaces into the harness), Plan 3 Phase 3E (wire jupyter
 into the harness), Plan 4 (Julia validation).
@@ -16,7 +16,7 @@ into the harness), Plan 4 (Julia validation).
 Build the Deno-side subprocess harness — the TypeScript package that
 receives JSON protocol messages on stdin, dispatches to a loaded engine
 module, and writes typed responses to stdout. This is the counterpart to
-Plan 1a's Rust-side subprocess manager.
+plan1a-host's Rust-side subprocess manager.
 
 **Build model:** Following the existing `quarto-system-runtime` pattern (see `crates/quarto-system-runtime/js/`):
 1. Source lives in `ts-packages/quarto-engine-host-deno/src/`
@@ -24,7 +24,7 @@ Plan 1a's Rust-side subprocess manager.
 3. Rust embeds it via `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")`
    in `ts_process.rs` (behind `#[cfg(not(target_arch = "wasm32"))]` with the rest of the module).
    Path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s to reach the repo root.
-   Plan 1a ships a placeholder file at this path so `include_str!` compiles cleanly on fresh clones; Plan 1b replaces the placeholder with the real esbuild output.
+   plan1a-host ships a placeholder file at this path so `include_str!` compiles cleanly on fresh clones; Plan 1b replaces the placeholder with the real esbuild output.
 4. At runtime, writes the embedded JS to a temp file and runs `deno run --allow-all <tempfile>`
 5. Only developers editing the TS harness need to rebuild (via `npm run build` in the package)
 
@@ -84,12 +84,11 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
   - Handle errors gracefully (catch, send error message, don't crash)
   - **Serial dispatch invariant.** Process one message at a time — never
     start handling message N+1 while N is still pending. The Rust transport
-    is request/response over a single channel (Plan 1a Phase 2), so this
+    is request/response over a single channel (plan1a-host), so this
     matches the protocol's expected shape and keeps state-machine reasoning
     simple.
 
-- [ ] **Must dispatch all message types** from the protocol (matching Plan 1a's
-  `ToEngine` enum exactly):
+- [ ] **Must dispatch all message types** from the protocol (matching plan1a-protocol's `ToEngine` enum exactly):
     - `loadEngine` → `await import(toFileUrl(enginePath))`, validate
       exports, call `engine.init?.(quartoAPI)` (optional — engines that
       use `quarto.*` implement it to stash the reference, per Q1
@@ -109,9 +108,9 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
       message's `enginePath` differs from the cached entry's path,
       respond with `error` ("engine name reused with different path:
       ${cachedPath} vs ${msg.enginePath}") — config drift is a bug, not
-      a silent overwrite. This idempotency is what lets Plan 1a use
+      a silent overwrite. This idempotency is what lets plan1a-engine use
       naive `OnceLock<...>` for the Rust-side init state without
-      double-checked locking; see Plan 1a Phase 4 "Race-free init via
+      double-checked locking; see plan1a-engine "Race-free init via
       harness idempotency."
     - `launchEngine` → if the engine is already launched (cached
       `instance` in the harness's per-engine record), return the cached
@@ -129,7 +128,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
       allocates kernel resources), and double-launching would leak
       processes / connections. This rule mirrors the `loadEngine` one
       and is what makes the Rust-side `OnceLock<LaunchEngineResult>`
-      safe under concurrent racers — see Plan 1a Phase 4. In dev
+      safe under concurrent racers — see plan1a-engine. In dev
       builds, also assert that `state.context` (if previously set by
       another engine's launch) hasn't changed — protocol allows
       per-engine context but in practice all engines share one.
@@ -195,8 +194,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
          `constants.ts` and ported into `@quarto/api/config/constants`.
          Keeping them on the side that already speaks Q1's vocabulary
          means automatic key-set updates when we sync `@quarto/api` from
-         Q1, no Rust-side translation table to maintain. See Plan 1a's
-         appendix discussion of `TsFormatInfo` for the full rationale.
+         Q1, no Rust-side translation table to maintain. See plan1a-protocol's appendix discussion of `TsFormatInfo` for the full rationale.
        - **Where in `@quarto/api`:** Plan 2 owns this. The lists land in
          `ts-packages/quarto-api/src/config/constants.ts` (matching Q1's
          path), exported via the `@quarto/api/config` subpath. If Plan 2
@@ -245,7 +243,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
     4. **If the result has `engineDependencies` and the engine implements
        `dependencies()`, call it now**, on the TS side, before responding.
        Pass the format and `lib_dir` (a `String` on the protocol — q2
-       always provides one, see Plan 1a's `TsExecuteOptions`). The engine
+       always provides one, see plan1a-protocol's `TsExecuteOptions`). The engine
        writes any required widget files to `lib_dir` and returns
        `DependenciesResult { includes: PandocIncludes }` — Q1's
        canonical shape (file paths to HTML wrapper files containing
@@ -257,7 +255,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
        is HTML wrapper files containing inline scripts and CDN URLs;
        converting that to Q2's `{ name, stylesheets, scripts }` is lossy
        (the inline registrations would be dropped). The two dep
-       channels are disjoint — see Plan 1a's appendix "Two disjoint
+       channels are disjoint — see plan1a-protocol's appendix "Two disjoint
        dep channels" note. For Q1-shaped engines, `htmlDependencies` on
        the wire is empty.
     6. **`htmlDependencies` is populated separately**, only by engines
@@ -301,7 +299,7 @@ Phase 1 → Phase 2 → Phase 3 → Phase 4
 - [ ] **No cooperative cancellation.** The harness installs no SIGINT
     handler and does not pass an `AbortSignal` to the engine. When q2
     needs to cancel a render or a request times out, the Rust side
-    SIGKILLs the subprocess (Plan 1a Phase 2). Rationale: TS engine
+    SIGKILLs the subprocess (plan1a-host). Rationale: TS engine
     extensions almost always block on socket I/O to a daemon (Julia
     server, Jupyter kernel, R subprocess). Aborting a JS-side
     `AbortSignal` would unwind the `fetch`/socket call but would not
@@ -419,7 +417,7 @@ not a Q1-style global. The contract:
     global available). Verify the failure mode is a clean load error,
     not silent corruption.
 
-- [ ] **Test: harness idempotency contract** (Plan 1a relies on this
+- [ ] **Test: harness idempotency contract** (plan1a-engine relies on this
     so its Rust-side init can use naive `OnceLock`). Two `loadEngine`
     messages for the same engine name with the same `enginePath`:
     `import()` runs once, `engine.init?.()` is called once, both
@@ -428,9 +426,9 @@ not a Q1-style global. The contract:
     invoked exactly once, both responses carry identical
     `LaunchEngineResult`. Use a test engine that increments per-call
     counters and exposes them via `quarto.console.error` for stderr
-    capture. This is **the** contract test that backs Plan 1a's
+    capture. This is **the** contract test that backs plan1a-engine's
     "Race-free init via harness idempotency" reasoning; if it
-    regresses, Plan 1a's `OnceLock`-based approach becomes unsound.
+    regresses, plan1a-engine's `OnceLock`-based approach becomes unsound.
 
 - [ ] **Test: harness `htmlDependency()` accumulator.** A test engine
     calls `quarto.htmlDependency({ name, stylesheets, scripts })`
@@ -499,12 +497,12 @@ not a Q1-style global. The contract:
       message dispatch, drained when assembling the response).
     - Relative paths in `stylesheets` / `scripts` are normalized against
       `TsExecuteOptions.lib_dir` before the harness emits them on the
-      wire (Plan 1a's path contract: absolute, on-disk).
+      wire (plan1a-protocol's path contract: absolute, on-disk).
     - Calling outside an `execute()` context (e.g., during `init()` or
       `claimsLanguage`) is a programming error; throw with a clear
       method-named message. This is consistent with the gated-namespace
       pattern.
-    - Plan 1a's q2-side `store_html_dependencies` dedupes by `name`
+    - plan1a-engine's q2-side `store_html_dependencies` dedupes by `name`
       (first-wins) with a `DiagnosticMessage::warning` on duplicate, so
       engine authors can rely on idempotent registration without tracking
       what's already been added by other engines.
@@ -556,7 +554,7 @@ not a Q1-style global. The contract:
        call `line.map(0, true)` in `buildSourceRanges()` get correct
        original file + position, even through include boundaries.
 
-  **Path conventions on the wire** (Plan 1a appendix, "Path conventions on
+  **Path conventions on the wire** (plan1a-protocol appendix, "Path conventions on
   the wire"). All `file` strings in `TsSourceMapEntry` are absolute and
   lexically normalized (no symlink resolution). The harness can rely on
   string equality between two paths referring to the same file; no
@@ -568,7 +566,7 @@ not a Q1-style global. The contract:
     The harness serializes this mapping by walking the `MappedString`'s
     underlying piece structure and emitting **one `TsSourceMapEntry` per
     piece** — same shape and same rule as the Rust side's flattening of
-    `SourceInfo::Concat::pieces` (Plan 1a appendix, "Source-map
+    `SourceInfo::Concat::pieces` (plan1a-protocol appendix, "Source-map
     flattening"). Each piece becomes one entry with `(start, length, file,
     file_offset)` derived from the piece's offset in the output and its
     mapped position in the source.
@@ -593,13 +591,13 @@ not a Q1-style global. The contract:
   - Return the `ExecutionEngineDiscovery` object
 
 - [ ] Create `src/types.ts` — protocol message type definitions (must match
-    the Rust enums in Plan 1a exactly).
+    the Rust enums in plan1a-protocol exactly).
 
 ### Phase 4: Bundle + CI
 
 - [ ] Build the bundle with `npm run build` and check
     `dist/engine-host-deno.js` into git. This replaces the placeholder
-    file Plan 1a committed at the same path. Following the precedent
+    file plan1a-host committed at the same path. Following the precedent
     set by `crates/quarto-system-runtime/js/dist/ejs-bundle.js`: the
     bundle is the q2 binary's *source* (it's `include_str!`-embedded
     into the Rust binary), so it's versioned alongside the Rust code
@@ -647,7 +645,7 @@ The contract for engine authors:
 This matches the convention for pandoc-adjacent tooling: stdout is the
 machine-readable channel, stderr is for diagnostics.
 
-Violations are detected on the Rust side (Plan 1a Phase 2): a non-JSON
+Violations are detected on the Rust side (plan1a-host): a non-JSON
 line on stdout terminates the subprocess and reports an actionable
 error naming `console.log`/`console.info` as the most likely cause.
 
@@ -657,7 +655,7 @@ The engine-host-deno harness is bundled into a single `.js` file using **esbuild
 
 **Build pipeline:**
 1. `ts-packages/quarto-engine-host-deno/esbuild.config.mjs` bundles `src/host.ts` → `dist/engine-host-deno.js`
-2. The bundle is checked into git (like `quarto-system-runtime/js/dist/ejs-bundle.js`). Plan 1a ships the path with placeholder content so `include_str!` compiles cleanly; Plan 1b replaces the placeholder with the real esbuild output. The bundle is treated as a versioned source artifact — q2's Rust crate `include_str!`-embeds it, so from cargo's perspective it's just another input file like any `.rs` source.
+2. The bundle is checked into git (like `quarto-system-runtime/js/dist/ejs-bundle.js`). plan1a-host ships the path with placeholder content so `include_str!` compiles cleanly; Plan 1b replaces the placeholder with the real esbuild output. The bundle is treated as a versioned source artifact — q2's Rust crate `include_str!`-embeds it, so from cargo's perspective it's just another input file like any `.rs` source.
 3. `include_str!("../../../../ts-packages/quarto-engine-host-deno/dist/engine-host-deno.js")` embeds it in the q2 binary (path is relative to `crates/quarto-core/src/engine/ts_process.rs` — four `..`s reach the repo root)
 4. At runtime, write the embedded string to a temp file, run `deno run --allow-all <tempfile>`
 
@@ -692,9 +690,9 @@ simplest approach and matches the existing `quarto-system-runtime` pattern.
 
 ### Why a separate plan from 1a?
 
-The Rust-side infrastructure (Plan 1a) and the Deno-side harness (this plan)
+The Rust-side infrastructure (plan1a-protocol/host/engine) and the Deno-side harness (this plan)
 are independent once the protocol schema is frozen. Splitting them makes
-Plan 1a focus on the Rust compile-time / trait / subprocess-management
+The plan1a sub-plans focus on the Rust compile-time / trait / subprocess-management
 concerns, while this plan focuses on a TypeScript package with its own build
 pipeline, esbuild config, and test setup. They can be worked on in parallel
 if two people are available, and the separation naturally reflects the
@@ -732,7 +730,7 @@ documentation is intentionally deferred.
 
 - [ ] `@quarto/engine-host-deno` package exists with package.json,
   esbuild.config.mjs, tsconfig
-- [ ] Harness dispatches every protocol message type from Plan 1a's `ToEngine`
+- [ ] Harness dispatches every protocol message type from plan1a-protocol's `ToEngine`
   enum (`LoadEngine`, `LaunchEngine`, `Shutdown`, `ClaimsLanguage`,
   `ClaimsFile`, `MarkdownForFile`, `Execute`, `IntermediateFiles`)
 - [ ] Two-step lifecycle works: `LoadEngine` produces a discovery surface
@@ -752,7 +750,7 @@ documentation is intentionally deferred.
 - [ ] MappedString serialization for `markdownForFile` responses is
   implemented and round-trips through the Rust side
 - [ ] No SIGINT handler is installed; cancellation/timeout flow is
-  SIGKILL-only on the Rust side (Plan 1a)
+  SIGKILL-only on the Rust side (plan1a-host)
 - [ ] `target()` is called fresh per `Execute` message; results are not
   memoized
 - [ ] State-machine QuartoAPI: `init?(quarto)` is called at `loadEngine`;
@@ -773,12 +771,12 @@ documentation is intentionally deferred.
   in Plans 2 and 3, stubs that throw "not yet implemented" otherwise)
 - [ ] Bundle builds cleanly with `npm run build`, produces
   `dist/engine-host-deno.js`, and the rebuilt bundle is committed to
-  git (replacing Plan 1a's placeholder)
+  git (replacing plan1a-host's placeholder)
 - [ ] CI check verifies the checked-in bundle matches what
   `npm run build` produces — catches "edited TS but didn't rebuild"
   drift
 - [ ] Harness idempotency contract test passes (`loadEngine` /
-  `launchEngine` repeats are no-ops; backs Plan 1a's naive-OnceLock
+  `launchEngine` repeats are no-ops; backs plan1a-engine's naive-OnceLock
   reasoning)
 - [ ] `quarto.htmlDependency()` engine-author helper accumulates
   registrations during `execute()` and emits them as
