@@ -215,7 +215,7 @@ trait method nor a protocol message is added now):
 **Not in protocol:**
 - `run()` — interactive mode, deferred to future plan
 
-See Plan 1a for the full protocol type definitions and rationale.
+See plan1a-protocol for the full protocol type definitions and rationale.
 
 ### TsExecuteResult
 
@@ -260,7 +260,7 @@ into q2-native fields. See `claude-notes/plans/2026-04-18-html-js-deps-design.md
 for the broader JS-deps story.
 
 **`html_dependencies` on q2's `ExecuteResult` struct** is the q2-native
-landing site (Plan 1a Phase 3). It reuses the existing
+landing site (plan1a-engine Phase 3). It reuses the existing
 `quarto-core::dependency::HtmlDependency` type — same producer-side shape
 that Lua filters already emit, same `store_html_dependencies` consumer path
 in `EngineExecutionStage`. `metadata` (from Quarto 1's `ExecuteResult`) is
@@ -272,7 +272,7 @@ execute options. The engine-host harness uses these to construct the
 `ExecutionTarget` and `MappedString` the engine expects. The engine never
 calls `target()` (harness-internal). `partitionedMarkdown()` is not invoked
 either — q2's `DocumentProfile` checkpoint covers Q1's project-indexing
-and format-resolution use cases for that method. See Plan 1a for details.
+and format-resolution use cases for that method. See plan1a-protocol for details.
 
 **Logs (stderr):** Engine extensions write logs to stderr. The `quarto.console.*` methods write to stderr with level prefixes so q2 can parse and display them. The harness captures the original `Deno.stdout` reference for protocol writes at startup; it does **not** override `console.*` or reassign `Deno.stdout`. Stdout protection is by contract: engines must not write to stdout (no `console.log`/`console.info`, no `Deno.stdout.writeSync`). Violations are detected on the Rust side as malformed protocol output and terminate the subprocess with an actionable error. See Plans 1a and 1b for the full contract.
 
@@ -395,7 +395,7 @@ a small `PlatformHost` interface that the consumer plugs in. This lets the
 same `@quarto/api` package serve two environments:
 
 - `@quarto/engine-host-deno` — the Deno subprocess harness delivered by
-  Plan 1a. Provides a `denoHost` that calls `Deno.readTextFileSync`,
+  Plan 1b. Provides a `denoHost` that calls `Deno.readTextFileSync`,
   `Deno.Command`, etc.
 - `@quarto/engine-host-wasm` — **future work**, not part of these plans —
   the in-browser harness for hub-client. Would provide a `wasmHost` backed
@@ -451,9 +451,11 @@ abstraction in Plan 2 is what enables it without rework to `@quarto/api`.
 | Plan | Sessions | Dependencies | Can start |
 |------|----------|-------------|-----------|
 | [Plan 0: Include Expansion & SourceInfo](2026-04-18-plan0-include-expansion-and-source-info.md) | 2-3 | Nothing | Now |
-| [Plan 1a: Protocol & Rust Core](2026-04-16-plan1a-protocol-and-core.md) | 1-2 | Plan 0 | After Plan 0 |
-| [Plan 1b: @quarto/engine-host-deno (Deno harness)](2026-04-16-plan1b-engine-host-deno.md) | 1 | Plan 1a Phase 1 (protocol schema) | After Plan 1a Phase 1 |
-| [Plan 1c: Extension Integration & E2E](2026-04-16-plan1c-extension-integration.md) | 1-2 | Plans 1a, 1b | After Plans 1a + 1b |
+| [Plan 1a-protocol: JSON message types](2026-04-16-plan1a-protocol.md) | 1 | Plan 0 | After Plan 0 |
+| [Plan 1a-host: Subprocess + transport](2026-04-16-plan1a-host.md) | 1 | plan1a-protocol | After plan1a-protocol |
+| [Plan 1a-engine: TsEngine + trait extensions](2026-04-16-plan1a-engine.md) | 1 | plan1a-protocol, plan1a-host | After plan1a-host |
+| [Plan 1b: @quarto/engine-host-deno (Deno harness)](2026-04-16-plan1b-engine-host-deno.md) | 1 | plan1a-protocol (frozen schema) | After plan1a-protocol |
+| [Plan 1c: Extension Integration & E2E](2026-04-16-plan1c-extension-integration.md) | 1-2 | plan1a-engine, plan1a-host, Plan 1b | After plan1a-engine + Plan 1b |
 | [Plan 2: @quarto/api (text, markdown, utilities) + QuartoAPI assembly](2026-04-16-quarto-markdown-and-api.md) | 1-2 | Nothing | Now (parallel with Plan 0) |
 | [Plan 3: @quarto/api/jupyter](2026-04-16-quarto-jupyter.md) | 2-3 | Plan 2A (package skeleton) | After Plan 2A |
 | [Plan 4: Julia Validation](2026-04-16-julia-validation.md) | 1-2 | Plans 1a, 1b, 1c, 2, 3 | After all others |
@@ -465,17 +467,21 @@ abstraction in Plan 2 is what enables it without rework to `@quarto/api`.
 Plan 0 (Include Expansion & SourceInfo)
     │
     ▼
-Plan 1a (Protocol & Rust Core)
-    │      │
-    │      └─(Phase 1: protocol schema frozen)─→ Plan 1b (@quarto/engine-host-deno)
-    │                                                │
-    └────────────────────┬───────────────────────────┘
-                         ▼
-                   Plan 1c (Extension Integration & E2E)
-                         │
-                         │
+plan1a-protocol (JSON message types) ──┐
+    │                                   │
+    ▼                                   │
+plan1a-host (Subprocess + transport)    │
+    │                                   ▼
+    ▼                              Plan 1b (@quarto/engine-host-deno)
+plan1a-engine (TsEngine + trait)        │
+    │                                   │
+    └────────────────┬──────────────────┘
+                     ▼
+              Plan 1c (Extension Integration & E2E)
+                     │
+                     │
 Plan 2 (@quarto/api: text, markdown, utilities) ─┐
-                         │                        ├──→ Plan 4 (Julia Validation)
+                     │                            ├──→ Plan 4 (Julia Validation)
 Plan 3 (@quarto/api/jupyter) ────────────────────┘
 ```
 
@@ -483,32 +489,46 @@ Plan 3 (@quarto/api/jupyter) ─────────────────
 pre-engine include shortcode expansion (correctness fix for all engines) and
 SourceInfo on the engine interface (parity with Quarto 1's MappedString).
 Plans 2 and 3 (TypeScript packages) can proceed in parallel since they don't
-touch the Rust engine interface. Plan 1a depends on Plan 0 because the
-protocol types must account for source mapping decisions made in Plan 0.
+touch the Rust engine interface. plan1a-protocol depends on Plan 0 because
+the protocol types must account for source mapping decisions made in Plan 0.
 
-**Plan 1a** delivers the Rust-side infrastructure: protocol types,
-subprocess management, `ExecutionEngine` trait extensions, `TsEngine` struct.
+**Plan 1a** delivers the Rust-side infrastructure, split into three sub-plans:
+- **plan1a-protocol** — JSON message types, `EngineHostContext`,
+  `TsExecuteOptions`, format mapping, source-map flattening, path
+  conventions, `ConfigValue → TsMetadataValue` rules. Pure data, no
+  behavior. Foundation for everything else.
+- **plan1a-host** — `EngineTransport` trait, `StdioTransport`,
+  `TsEngineHost` lifecycle, error categories, timeouts, SIGKILL,
+  cancellation, stderr forwarding, bundle embedding. The q2-side
+  subprocess plumbing.
+- **plan1a-engine** — `ExecutionEngine` trait extensions (`claims_*`,
+  `markdown_for_file`, `NotSupported`), `HtmlDependency` relocation,
+  `HANDLED_LANGUAGES`, dedup; `TsEngine` struct, two-step lazy
+  lifecycle, hint pre-filter, alias map, race-free init,
+  `MockTransport` tests.
 
 **Plan 1b** is the Deno-side harness (`@quarto/engine-host-deno` package):
 esbuild bundle, `host.ts` main loop, `deno-host.ts` PlatformHost impl,
 `mapped-source.ts` MappedString rehydration, `quarto-api.ts` stub,
-`engine-loader.ts`. Gated only on Plan 1a Phase 1 (the frozen JSON schema);
-otherwise runs in parallel with 1a Phases 2-4. **Plan 1a ships a placeholder
-`dist/engine-host-deno.js` so its `include_str!` compiles independently of
-Plan 1b — see Plan 1a's "Bundle embedding" section.** Plan 1a's tests
-exercise the protocol via a hand-written stub fixture
-(`tests/fixtures/stub-engine-host.js`), not the embedded placeholder.
-Plan 1b replaces the placeholder file's contents with the real esbuild
-output at the end of its work.
+`engine-loader.ts`. Gated only on plan1a-protocol (the frozen JSON
+schema); otherwise runs in parallel with plan1a-host and plan1a-engine.
+**plan1a-host ships a placeholder `dist/engine-host-deno.js` so its
+`include_str!` compiles independently of Plan 1b — see plan1a-host's
+"Bundle embedding" section.** plan1a-engine's tests use a `MockTransport`
+that bypasses the subprocess, not the embedded placeholder. Plan 1b
+replaces the placeholder file's contents with the real esbuild output at
+the end of its work.
 
 **Plan 1c** wires 1a + 1b into the extension system: `_extension.yml`
 engine parsing, `deno bundle` build step, registry migration to
 `StageContext`, 4-phase detection rewrite, and the echo engine end-to-end
 test (which exercises the full stack).
 
-Plans 1a, 1b, 2, and 3 each have a **standalone core** that is independent:
-- Plan 1a: Rust infrastructure (Phases 1-4)
-- Plan 1b: Deno harness package (Phases 1-4 of 1b, its own numbering)
+The five plans of the engine-extension stack each have a **standalone core**:
+- plan1a-protocol: data types
+- plan1a-host: subprocess plumbing
+- plan1a-engine: trait extensions + TsEngine
+- Plan 1b: Deno harness package
 - Plan 2: `@quarto/api` package skeleton + `text/` and `markdown/` subpaths + types (Phases 2A, 2B, 2D)
 - Plan 3: `@quarto/api/jupyter` subpath (Phases 3A-3D, 3F)
 
@@ -525,9 +545,9 @@ Plan 4 integrates everything and depends on all plans being complete.
 
 ### Critical path
 
-With parallel execution: Plan 0 (2-3 sessions) → Plan 1a Phase 1 (schema
-freeze) → Plans 1a Phases 2-4, 1b, 2, and 3 in parallel → Plan 1c (1-2
-sessions) → Plan 4 (1-2 sessions) = **6-10 sessions elapsed**.
+With parallel execution: Plan 0 (2-3 sessions) → plan1a-protocol (schema
+freeze) → plan1a-host, plan1a-engine, Plan 1b, Plan 2, Plan 3 in parallel
+→ Plan 1c (1-2 sessions) → Plan 4 (1-2 sessions) = **6-10 sessions elapsed**.
 
 ## Key File Paths (q2)
 
