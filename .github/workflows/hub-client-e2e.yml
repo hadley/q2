@@ -142,7 +142,17 @@ jobs:
       - name: Run E2E tests
         run: |
           cd hub-client
-          npx playwright test --ignore-glob '*/smoke-all.spec.ts' --ignore-glob '*/theme-subdir-e2e.spec.ts'
+          npx playwright test \
+            e2e/import-zip.spec.ts \
+            e2e/preview-extraction.spec.ts \
+            e2e/project-loading.spec.ts \
+            e2e/q2-debug-render-components.spec.ts \
+            e2e/q2-preview-inline-edit.spec.ts \
+            e2e/q2-preview-render-components-comment.spec.ts \
+            e2e/q2-preview-render-components-drag.spec.ts \
+            e2e/q2-preview-render-components-kanban.spec.ts \
+            e2e/share-link-project-set.spec.ts \
+            e2e/smoke.spec.ts
 
       # Run visual regression tests
       - name: Run visual tests
