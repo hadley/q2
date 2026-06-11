@@ -41,7 +41,7 @@ export default defineConfig({
   // 2 cores. Running more workers than cores causes the WASM render
   // pipeline to stall under contention and individual tests miss the
   // preview-render deadline non-deterministically.
-  workers: process.env.CI ? 2 : undefined,
+  workers: process.env.CI ? 1 : undefined,
   // HTML reporter
   reporter: 'html',
 
