@@ -14,7 +14,7 @@ export const Para = (args: NodeArgs<ParaBlock>) => {
         && !ctx?.editingDisabled;
 
     return (
-        <p {...(isEditable ? { 'data-block-pool-id': poolId } : {})}>
+        <p {...(isEditable ? { 'data-block-pool-id': poolId, tabIndex: -1 } : {})}>
             {renderChildren(args)}
         </p>
     );
