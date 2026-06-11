@@ -282,24 +282,10 @@ export function vfsListFiles(): VfsResponse {
 
 /**
  * Clear all files from the virtual filesystem.
- *
- * Prefer {@link vfsClearAsync} at call sites that may race with an
- * in-flight render (connect, disconnect, project switch). Direct
- * `vfsClear()` is fine in synchronous teardown / test setup where no
- * render can be running.
  */
 export function vfsClear(): VfsResponse {
   const wasm = getWasm();
   return JSON.parse(wasm.vfs_clear());
-}
-
-/**
- * Queue-safe vfsClear. Waits for any in-flight render to complete
- * before clearing so a project switch or reconnect never wipes VFS
- * state from underneath an active render.
- */
-export function vfsClearAsync(): Promise<void> {
-  return enqueueRender(async () => { vfsClear(); });
 }
 
 /**
