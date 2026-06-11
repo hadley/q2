@@ -282,24 +282,10 @@ export function vfsListFiles(): VfsResponse {
 
 /**
  * Clear all files from the virtual filesystem.
- *
- * Prefer {@link vfsClearAsync} at call sites that may race with an
- * in-flight render (connect, disconnect, project switch). Direct
- * `vfsClear()` is fine in synchronous teardown / test setup where no
- * render can be running.
  */
 export function vfsClear(): VfsResponse {
   const wasm = getWasm();
   return JSON.parse(wasm.vfs_clear());
-}
-
-/**
- * Queue-safe vfsClear. Waits for any in-flight render to complete
- * before clearing so a project switch or reconnect never wipes VFS
- * state from underneath an active render.
- */
-export function vfsClearAsync(): Promise<void> {
-  return enqueueRender(async () => { vfsClear(); });
 }
 
 /**
@@ -417,22 +403,11 @@ export function setRenderListener(listener: RenderListener | null): void {
   renderListener = listener;
 }
 
-// Serial queue — ensures renders and VFS clears are never concurrent.
-// The WASM render pipeline is non-reentrant w.r.t. VFS state: it reads
-// project files and writes artifact files (styles.css, etc.) during a
-// single async call. Because render_page_in_project_with_attribution is
-// a Rust `async fn`, it yields the JS event loop at internal await points,
-// so two overlapping render calls share VFS state in undefined ways.
-// Serialising here is the minimal correct fix: each call waits for the
-// previous one to finish before it starts. The tail swallows errors so a
-// failed render does not permanently jam the queue.
-let _renderSerial: Promise<void> = Promise.resolve();
-
-function enqueueRender<T>(fn: () => Promise<T>): Promise<T> {
-  const next = _renderSerial.then(fn);
-  _renderSerial = next.then(() => {}, () => {});
-  return next;
-}
+// Observability counters — no behaviour change, purely diagnostic.
+// Logs when two renderToHtml calls are active simultaneously to confirm
+// (or deny) the concurrent-render hypothesis.
+let _activeRenders = 0;
+let _concurrentRenderEvents = 0;
 
 /**
  * Render a QMD file from the virtual filesystem.
@@ -1126,10 +1101,15 @@ export function _resetUserGrammarCacheForTest(): void {
  *
  * @param options - Render options with required documentPath
  */
-export function renderToHtml(
+export async function renderToHtml(
   options: RenderToHtmlOptions
 ): Promise<RenderResult> {
-  return enqueueRender(async () => {
+  _activeRenders++;
+  if (_activeRenders > 1) {
+    _concurrentRenderEvents++;
+    console.warn(`[exp/concurrentRender] ${_activeRenders} renders active simultaneously (event #${_concurrentRenderEvents}, path=${options.documentPath})`);
+  }
+  try {
     const result = await renderToHtmlInner(options);
     if (renderListener) {
       try {
@@ -1139,7 +1119,12 @@ export function renderToHtml(
       }
     }
     return result;
-  });
+  } finally {
+    _activeRenders--;
+    if (_activeRenders === 0 && _concurrentRenderEvents > 0) {
+      console.warn(`[exp/concurrentRender] render drained; total concurrent events so far: ${_concurrentRenderEvents}`);
+    }
+  }
 }
 
 async function renderToHtmlInner(
