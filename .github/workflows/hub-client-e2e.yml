@@ -138,11 +138,12 @@ jobs:
         if: inputs.recreate-all-snapshots == true
         run: find hub-client/e2e -type d -name '*-snapshots' -exec rm -rf {} + || true
 
-      # Run E2E tests (functional)
+      # Run E2E tests (functional) — custom specs only, excluding smoke-all
+      # and theme-subdir (parameterized fixtures covered by WASM tests).
       - name: Run E2E tests
         run: |
           cd hub-client
-          npx playwright test
+          npx playwright test --ignore-glob '**/smoke-all.spec.ts' --ignore-glob '**/theme-subdir-e2e.spec.ts'
 
       # Run visual regression tests
       - name: Run visual tests
