@@ -15,6 +15,12 @@ be in reverse chronological order (latest first).
 
 -->
 
+### 2026-06-13
+
+- [`c96f06a0`](https://github.com/quarto-dev/q2/commits/c96f06a0): Refactor P3.2 nested-buffer gating into a testable pure helper (`computeNestedEditBuffers`) — no behavior change, test coverage now genuinely fails on revert.
+- [`aae25bf0`](https://github.com/quarto-dev/q2/commits/aae25bf0): Fix preferences reset — adding the depth-cursor setting no longer wipes other saved preferences.
+- [`7f14e5ed`](https://github.com/quarto-dev/q2/commits/7f14e5ed): Add "Depth cursor (nested blocks)" preview setting (default off) and thread it to the renderer (both hub-client and SPA hosts); when enabled, the preview context exposes per-block nested edit buffers for P3.3 to consume.
+
 ### 2026-06-12
 
 - [`3a35de43`](https://github.com/quarto-dev/q2/commits/3a35de43): Project-creation scaffolds (`create_project`) now render their templates in pure Rust (quarto-doctemplate) instead of EJS via the JS bridge; titles containing quotes, backslashes, or `&` now produce correct YAML in `_quarto.yml` and `index.qmd`.
