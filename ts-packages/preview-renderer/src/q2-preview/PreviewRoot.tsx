@@ -28,7 +28,7 @@ import { AssetManifestContext } from './AssetManifestContext';
 import { NoteNumberingContext } from './NoteNumberingContext';
 import { RevealDeck } from './RevealDeck';
 import { installLinkHandlers } from '../utils/iframeLinkHandlers';
-import { buildDepthCommitDestination, buildDepthSurfaces, parentSurface, childSurfaceToward } from './depthNav';
+import { buildNestingCommitDestination, buildNestingSurfaces, parentSurface, childSurfaceToward } from './nestingNav';
 import { sliceBytes } from '../utils/sliceSource';
 
 /**
@@ -97,10 +97,10 @@ export interface PreviewRootProps {
     /** Globally disable the edit surface (bd-ov4gqk3m). */
     editingDisabled?: boolean;
     /**
-     * P3.2: depth-cursor mode for nested blocks. When true, the context
-     * exposes depth-cursor behaviour. Default-off (undefined/false).
+     * P3.2: nesting-cursor mode for nested blocks. When true, the context
+     * exposes nesting-cursor behaviour. Default-off (undefined/false).
      */
-    unlockDepthCursor?: boolean;
+    unlockNestingCursor?: boolean;
     /**
      * P3.2: per-siKey clean QMD buffers for nested blocks, produced by
      * the host's `regenerateNestedBuffers` call. Undefined when off.
@@ -222,7 +222,7 @@ export function PreviewRoot(props: PreviewRootProps) {
     // content without a stale closure over props.renderedContent.
     const renderedContentRef = useRef<string>(props.renderedContent ?? '');
     // P3.3 §3b: sourceIndexRef / nestedEditBuffersRef — stable refs so
-    // requestDepthMove (a useCallback(fn, [])) can read the latest values.
+    // requestNestingMove (a useCallback(fn, [])) can read the latest values.
     const sourceIndexRef = useRef<Map<string, { reachabilityClass: string }> | null | undefined>(null);
     const nestedEditBuffersRef = useRef<Record<string, string> | undefined>(undefined);
 
@@ -493,11 +493,11 @@ export function PreviewRoot(props: PreviewRootProps) {
             };
 
             // Commit the edit and close the editor.
-            // Use the LIVE identity from editTargetRef.current (via buildDepthCommitDestination)
+            // Use the LIVE identity from editTargetRef.current (via buildNestingCommitDestination)
             // rather than the per-render closure sourceInfoJson. For editable blocks (t=0, d=0)
             // the two are string-identical (see commit-destination-equivalence.test.ts), but the
             // live form anchors to the self-healed identity in every reachable commit state.
-            const dest = buildDepthCommitDestination(editTargetRef.current);
+            const dest = buildNestingCommitDestination(editTargetRef.current);
             if (dest === null) {
                 // No active target — skip commit and abort the move.
                 editDraftRef.current = null;
@@ -672,13 +672,13 @@ export function PreviewRoot(props: PreviewRootProps) {
         }, 250);
 
         // Commit A (same wire format as requestMove's dirty path).
-        // Use the LIVE identity from editTargetRef.current (via buildDepthCommitDestination)
+        // Use the LIVE identity from editTargetRef.current (via buildNestingCommitDestination)
         // rather than the per-render closure sourceInfoJson. At this point editTargetRef.current
         // is still A's identity (the editor is closing A, not B) — correct to use here.
         // For editable blocks (t=0, d=0) the two are string-identical
         // (see commit-destination-equivalence.test.ts), but the live form anchors to
         // the self-healed identity in every reachable commit state.
-        const destA = buildDepthCommitDestination(editTargetRef.current);
+        const destA = buildNestingCommitDestination(editTargetRef.current);
         if (destA === null) {
             // No active target — skip commit and clean up.
             editDraftRef.current = null;
@@ -723,8 +723,8 @@ export function PreviewRoot(props: PreviewRootProps) {
      * editTargetRef.current so an unmount-time blur cannot write to a stale
      * byte range. No-ops when editTargetRef.current is null.
      */
-    const commitDepthEdit = useCallback((newText: string) => {
-        const dest = buildDepthCommitDestination(editTargetRef.current);
+    const commitNestingEdit = useCallback((newText: string) => {
+        const dest = buildNestingCommitDestination(editTargetRef.current);
         if (dest === null) return; // no active target → no-op
         const payload: PreviewNodeEditPayload = {
             __isPreviewNodeEdit: true,
@@ -736,10 +736,10 @@ export function PreviewRoot(props: PreviewRootProps) {
     }, []);
 
     /**
-     * Shared re-target core (factored out of requestDepthMove). Re-seeds the draft
+     * Shared re-target core (factored out of requestNestingMove). Re-seeds the draft
      * from the new node's clean buffer/slice and re-anchors editTarget. No commit.
      */
-    const applyDepthRetarget = useCallback((next: { r0: number; r1: number }, leafAnchorR0: number) => {
+    const applyNestingRetarget = useCallback((next: { r0: number; r1: number }, leafAnchorR0: number) => {
         const et = editTargetRef.current;
         if (!et) return;
         const content = renderedContentRef.current;
@@ -759,7 +759,7 @@ export function PreviewRoot(props: PreviewRootProps) {
                 boxStyle = m.boxStyle;
             }
         }
-        pendingCaretRef.current = null; // depth move/jump has no caret-edge hint
+        pendingCaretRef.current = null; // nesting move/jump has no caret-edge hint
         setEditTargetRaw({
             anchorR0: next.r0,
             anchorR1: next.r1,
@@ -772,29 +772,29 @@ export function PreviewRoot(props: PreviewRootProps) {
     }, []);
 
     /**
-     * P3.3 §3b: move the depth cursor to the AST parent ('out') or the child
+     * P3.3 §3b: move the nesting cursor to the AST parent ('out') or the child
      * toward leafAnchorR0 ('in'). Clamps at the ends (no parent → out no-ops;
      * cursor is a leaf → in no-ops). Re-seeds the draft from the new node's
      * clean buffer (nestedEditBuffers[siKey] ?? anchorSlice). Does NOT commit.
      */
-    const requestDepthMove = useCallback((direction: 'in' | 'out') => {
+    const requestNestingMove = useCallback((direction: 'in' | 'out') => {
         const et = editTargetRef.current;
         if (!et) return;
-        const surfaces = buildDepthSurfaces(sourceIndexRef.current);
+        const surfaces = buildNestingSurfaces(sourceIndexRef.current);
         const next = direction === 'out'
             ? parentSurface(surfaces, et.anchorR0, et.anchorR1)
             : childSurfaceToward(surfaces, et.anchorR0, et.anchorR1, et.leafAnchorR0 ?? et.anchorR0);
         if (!next) return; // clamp — no-op at the path end
-        applyDepthRetarget({ r0: next.r0, r1: next.r1 }, et.leafAnchorR0 ?? et.anchorR0);
+        applyNestingRetarget({ r0: next.r0, r1: next.r1 }, et.leafAnchorR0 ?? et.anchorR0);
     }, []);
 
-    // P3.4: jump the depth cursor directly to a chosen ancestor crumb's range.
+    // P3.4: jump the nesting cursor directly to a chosen ancestor crumb's range.
     // leafAnchorR0 is UNCHANGED by a jump, so a later 'in' still descends toward
     // the originally-clicked leaf.
-    const requestDepthSelect = useCallback((r0: number, r1: number) => {
+    const requestNestingSelect = useCallback((r0: number, r1: number) => {
         const et = editTargetRef.current;
         if (!et) return;
-        applyDepthRetarget({ r0, r1 }, et.leafAnchorR0 ?? et.anchorR0);
+        applyNestingRetarget({ r0, r1 }, et.leafAnchorR0 ?? et.anchorR0);
     }, []);
 
     // Refs so the link-handler closure (installed once at mount)
@@ -960,7 +960,7 @@ export function PreviewRoot(props: PreviewRootProps) {
                 sourceIndex,
                 resolveSource,
                 editingDisabled: props.editingDisabled,
-                unlockDepthCursor: props.unlockDepthCursor,
+                unlockNestingCursor: props.unlockNestingCursor,
                 nestedEditBuffers: props.nestedEditBuffers,
                 requestMove,
                 pendingCaretRef,
@@ -969,9 +969,9 @@ export function PreviewRoot(props: PreviewRootProps) {
                 requestClickSwitch,
                 handleClickSwitchBlur,
                 consumeDirtySwitchHandled,
-                commitDepthEdit,
-                requestDepthMove,
-                requestDepthSelect,
+                commitNestingEdit,
+                requestNestingMove,
+                requestNestingSelect,
             }}
         >
             {/* previewHostRef scopes tile queries (tileForAnchorR0) to the

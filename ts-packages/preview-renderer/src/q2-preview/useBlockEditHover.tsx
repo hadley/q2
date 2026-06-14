@@ -59,7 +59,7 @@ export function useBlockEditHover(): {
     const activate = useCallback((el: Element) => {
         // P3.3: mode branch — unlocked uses the leaf (deepest pool-id),
         // locked uses resolveLockedTile (collapses to outermost prefixing container).
-        const tile = ctx?.unlockDepthCursor
+        const tile = ctx?.unlockNestingCursor
             ? el.closest('[data-block-pool-id]')      // leaf: deepest pool-id, no collapse
             : resolveLockedTile(el);
         if (!tile) return;
@@ -150,7 +150,7 @@ export function useBlockEditHover(): {
                 const el = findEditTarget(e);
                 if (el) {
                     // P3.3: mode-aware tile resolution (same as activate() does).
-                    const clickedEl = ctx.unlockDepthCursor
+                    const clickedEl = ctx.unlockNestingCursor
                         ? (el.closest('[data-block-pool-id]') ?? el)
                         : (resolveLockedTile(el) ?? el);
                     // Check if this tile is different from the current edit target.

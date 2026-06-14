@@ -4,7 +4,7 @@
  * Two regression back-fill tests that pin already-shipped behaviors:
  *
  *  Test 1 ★ (fail-on-revert): click-outside-resets-to-leaf (unlocked)
- *    With an editor open (unlockDepthCursor=true), a mouse click on a *different*
+ *    With an editor open (unlockNestingCursor=true), a mouse click on a *different*
  *    nested block switches the editor to that block's LEAF — not to its prefixing
  *    container (which is what LOCKED mode would pick).
  *
@@ -128,7 +128,7 @@ describe('P3.3 §3b test 1 ★ — click-outside-resets-to-leaf (unlocked)', () 
             currentFilePath: '/test.qmd',
             assetManifest: {},
             setAst,
-            unlockDepthCursor: true,
+            unlockNestingCursor: true,
             onNavigateToDocument: () => {},
         };
 
@@ -232,7 +232,7 @@ describe('P3.3 §3b test 2 ★ — ancestor-only change re-derives path, cursor 
             currentFilePath: '/test.qmd',
             assetManifest: {},
             setAst,
-            unlockDepthCursor: true,
+            unlockNestingCursor: true,
             onNavigateToDocument: () => {},
         };
 
@@ -276,7 +276,7 @@ describe('P3.3 §3b test 2 ★ — ancestor-only change re-derives path, cursor 
                     currentFilePath="/test.qmd"
                     assetManifest={{}}
                     setAst={setAst}
-                    unlockDepthCursor={true}
+                    unlockNestingCursor={true}
                     onNavigateToDocument={() => {}}
                 />,
             );
